@@ -17,4 +17,6 @@ $zip = Join-Path $release "$name.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $stage -DestinationPath $zip
 Remove-Item (Split-Path $stage) -Recurse -Force
+# Stable name for the README download link; attach both files to the GitHub release.
+Copy-Item $zip (Join-Path $release 'ExchangeHybridLicenseEnabler.zip') -Force
 $zip

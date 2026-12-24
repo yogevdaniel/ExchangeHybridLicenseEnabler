@@ -79,26 +79,23 @@ Start in `ReportOnly` or `ApprovalRequired` mode, and read the [disclaimer](#dis
 
 ### One command: download, extract and deploy
 
-Paste into PowerShell on Windows. It installs the GitHub CLI and PowerShell 7 with `winget` if they are missing, asks you to sign in to GitHub in the browser if needed (this repository is private), downloads the latest release and starts the deployment.
+Paste into PowerShell on Windows. It installs PowerShell 7 with `winget` if it is missing, downloads the latest release and starts the deployment. No GitHub account is needed.
 
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $repo = 'yogevdaniel/ExchangeHybridLicenseEnabler'
-  foreach ($tool in @{ Name = 'gh'; Id = 'GitHub.cli'; Path = "$env:ProgramFiles\GitHub CLI" }, @{ Name = 'pwsh'; Id = 'Microsoft.PowerShell'; Path = "$env:ProgramFiles\PowerShell\7" }) {
-    if (-not (Get-Command $tool.Name -ErrorAction SilentlyContinue)) {
-      winget install --id $tool.Id --exact --source winget --accept-source-agreements --accept-package-agreements
-      $env:Path += ";$($tool.Path)"
-    }
+  $ProgressPreference = 'SilentlyContinue'
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
+    winget install --id Microsoft.PowerShell --exact --source winget --accept-source-agreements --accept-package-agreements
+    $env:Path += ";$env:ProgramFiles\PowerShell\7"
   }
-  cmd /c "gh repo view $repo >nul 2>&1"
-  if ($LASTEXITCODE) { gh auth login --hostname github.com --git-protocol https --web }
   $dir = "$HOME\ExLicEnabler\$(Get-Date -Format yyyyMMdd-HHmmss)"
-  gh release download --repo $repo --pattern '*.zip' --dir $dir
-  if ($LASTEXITCODE) { throw "Download failed. Sign in with a GitHub account that can access $repo." }
-  $zip = Get-ChildItem $dir -Filter *.zip
-  Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dir
-  Set-Location "$dir\$($zip.BaseName)"
+  $null = New-Item -ItemType Directory -Force $dir
+  $url = 'https://github.com/yogevdaniel/ExchangeHybridLicenseEnabler/releases/latest/download/ExchangeHybridLicenseEnabler.zip'
+  Invoke-WebRequest $url -OutFile "$dir\ExLic.zip" -UseBasicParsing
+  Expand-Archive -LiteralPath "$dir\ExLic.zip" -DestinationPath $dir
+  Set-Location (Get-ChildItem $dir -Directory | Select-Object -First 1).FullName
   Get-ChildItem -Recurse -File | Unblock-File
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\Deploy-ExLicEnabler.ps1
 }
