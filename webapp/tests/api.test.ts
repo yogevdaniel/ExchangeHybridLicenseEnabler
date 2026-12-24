@@ -1,0 +1,192 @@
+import type { AddressInfo } from 'node:net';
+import type { Server } from 'node:http';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { createApp } from '../server/src/app.ts';
+import type { Principal } from '../server/src/auth.ts';
+import { MemoryTableStore } from '../server/src/fake/store.ts';
+import { fromRow, toRow } from '../server/src/rows.ts';
+import type { Jobs } from '../server/src/services.ts';
+import { DEFAULT_SETTINGS } from '../shared/settings.ts';
+
+const ADMIN_ID = '11111111-1111-4111-8111-111111111111';
+const USER_ID = '22222222-2222-4222-8222-222222222222';
+const principal = (role: string): Principal => ({ oid: ADMIN_ID, upn: `${role.toLowerCase()}@contoso.com`, name: role, roles: role === 'None' ? [] : [role] });
+
+let store: MemoryTableStore;
+let started: { jobName: string; parameters: Record<string, string> }[];
+let failJobs: boolean;
+const servers: Server[] = [];
+
+const jobs: Jobs = {
+  async start(jobName, parameters) {
+    if (failJobs) throw new Error('ARM unavailable');
+    started.push({ jobName, parameters });
+  },
+  status: async () => 'Running',
+};
+
+const app = () => createApp({
+  verifyToken: async (token) => {
+    if (!['Reader', 'Operator', 'Admin', 'None'].includes(token)) throw new Error('bad token');
+    return principal(token);
+  },
+  store,
+  jobs,
+  directory: { searchUsers: async () => [], findByUpns: async () => [], searchGroups: async () => [], groupMembers: async () => ({ items: [], truncated: false }) },
+  authConfig: { tenantId: 't', clientId: 'c', scope: 'api://c/access_as_user' },
+  version: 'test',
+});
+
+async function serve(target = app()) {
+  const server = target.listen(0, '127.0.0.1');
+  servers.push(server);
+  await new Promise((r) => server.once('listening', r));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+let base: string;
+const call = async (method: string, path: string, role?: string, body?: unknown) => {
+  const res = await fetch(base + path, {
+    method,
+    headers: { ...(role && { Authorization: `Bearer ${role}` }), ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, headers: res.headers, body: (await res.json()) as any };
+};
+
+const requests = async () => (await store.list('requests', { partitionKey: 'req' })).map((row) => ({ row, data: fromRow<Record<string, any>>(row)! }));
+
+beforeEach(async () => {
+  store = new MemoryTableStore();
+  started = [];
+  failJobs = false;
+  store.upsert('config', toRow('config', 'settings', DEFAULT_SETTINGS));
+  store.upsert('users', toRow('user', USER_ID, {
+    id: USER_ID, upn: 'user1@contoso.com', displayName: 'User One', state: 'NeedsReview', source: 'App', reasons: [],
+  }, { state: 'NeedsReview', upn: 'user1@contoso.com' }));
+  base = await serve();
+});
+
+afterAll(() => servers.forEach((s) => s.close()));
+
+describe('authentication and roles', () => {
+  it('requires a valid token and an app role', async () => {
+    expect((await call('GET', '/api/me')).status).toBe(401);
+    expect((await call('GET', '/api/me', 'forged')).status).toBe(401);
+    const noRole = await call('GET', '/api/me', 'None');
+    expect(noRole.status).toBe(403);
+    expect(noRole.body.error.code).toBe('noAccess');
+    expect((await call('GET', '/api/me', 'Reader')).body.role).toBe('Reader');
+  });
+
+  it('forbids Readers and Operators from Admin actions without writing anything', async () => {
+    for (const role of ['Reader', 'Operator']) {
+      expect((await call('POST', `/api/review/${USER_ID}/approve`, role, { confirmUpn: 'user1@contoso.com' })).status).toBe(403);
+      expect((await call('POST', `/api/review/${USER_ID}/reject`, role, { note: '' })).status).toBe(403);
+      expect((await call('PUT', '/api/settings', role, { batchSize: 5 })).status).toBe(403);
+      expect((await call('POST', '/api/settings/resume', role)).status).toBe(403);
+    }
+    expect((await call('POST', '/api/run', 'Reader', { action: 'Monitor' })).status).toBe(403);
+    expect((await call('POST', '/api/rollout/queue', 'Reader', { ids: [USER_ID] })).status).toBe(403);
+    expect(await requests()).toHaveLength(0);
+    expect(started).toHaveLength(0);
+  });
+});
+
+describe('engine requests', () => {
+  it('writes a pending request row and starts the runbook', async () => {
+    const res = await call('POST', '/api/rollout/queue', 'Operator', { ids: [USER_ID] });
+    expect(res.status).toBe(202);
+    const [{ row, data }] = await requests();
+    expect(row.rowKey).toBe(res.body.requestId);
+    expect(row.rowKey).toMatch(/^\d{17}-[0-9a-f]{8}$/);
+    expect(row.status).toBe('Pending');
+    expect(data).toMatchObject({
+      type: 'Queue', payload: { ids: [USER_ID] }, requestedBy: 'operator@contoso.com', requestedById: ADMIN_ID,
+      requestedByRole: 'Operator', status: 'Pending', jobName: res.body.jobName,
+    });
+    expect(started).toEqual([{ jobName: res.body.jobName, parameters: { Action: 'ProcessRequests' } }]);
+
+    const view = await call('GET', `/api/requests/${res.body.requestId}`, 'Operator');
+    expect(view.body).toMatchObject({ status: 'Pending', jobStatus: 'Running', type: 'Queue' });
+  });
+
+  it('keeps the request when the job cannot start', async () => {
+    failJobs = true;
+    const res = await call('POST', '/api/users/actions', 'Operator', { action: 'recheck', ids: [USER_ID] });
+    expect(res.status).toBe(202);
+    expect(res.body.jobStarted).toBe(false);
+    expect((await requests())[0].data.type).toBe('Recheck');
+    expect((await call('POST', '/api/run', 'Operator', { action: 'Monitor' })).status).toBe(502);
+  });
+
+  it('rejects invalid ids', async () => {
+    expect((await call('POST', '/api/rollout/preflight', 'Operator', { ids: ["x' or 1"] })).status).toBe(400);
+    const many = Array.from({ length: 501 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`);
+    expect((await call('POST', '/api/rollout/preflight', 'Operator', { ids: many })).body.error.code).toBe('tooMany');
+  });
+
+  it('approves only when the typed UPN matches exactly', async () => {
+    for (const confirmUpn of ['user2@contoso.com', 'USER1@contoso.com', 'user1@contoso.com ']) {
+      const res = await call('POST', `/api/review/${USER_ID}/approve`, 'Admin', { confirmUpn });
+      expect(res.body.error.code).toBe('upnMismatch');
+    }
+    expect(await requests()).toHaveLength(0);
+
+    const res = await call('POST', `/api/review/${USER_ID}/approve`, 'Admin', { confirmUpn: 'user1@contoso.com' });
+    expect(res.status).toBe(202);
+    expect((await requests())[0].data).toMatchObject({ type: 'Approve', requestedByRole: 'Admin', payload: { id: USER_ID, confirmUpn: 'user1@contoso.com' } });
+  });
+});
+
+describe('settings', () => {
+  it.each([
+    [{ batchSize: 0 }, 'batchSize'],
+    [{ maxPerDay: 10001 }, 'maxPerDay'],
+    [{ observationHours: 1.5 }, 'observationHours'],
+    [{ circuitBreakerThreshold: '3' }, 'circuitBreakerThreshold'],
+    [{ addSchedule: { time: '24:00' } }, 'addSchedule.time'],
+    [{ addSchedule: { days: [7] } }, 'addSchedule.days'],
+    [{ addSchedule: { timeZone: 'Mars/Olympus' } }, 'addSchedule.timeZone'],
+    [{ mode: 'Delete' }, 'mode'],
+    [{ groupId: ADMIN_ID }, 'groupId'],
+  ])('rejects %j', async (body, field) => {
+    const res = await call('PUT', '/api/settings', 'Admin', body);
+    expect(res.status).toBe(400);
+    expect(res.body.error.fields).toContain(field);
+    expect(await requests()).toHaveLength(0);
+  });
+
+  it('sends only changed keys plus the previous values', async () => {
+    const res = await call('PUT', '/api/settings', 'Admin', { batchSize: 20, maxPerDay: 50, addSchedule: { time: '10:30' } });
+    expect(res.status).toBe(202);
+    const { payload } = (await requests())[0].data;
+    expect(Object.keys(payload).sort()).toEqual(['addSchedule', 'batchSize', 'previous']);
+    expect(payload.addSchedule).toEqual({ ...DEFAULT_SETTINGS.addSchedule, time: '10:30' });
+    expect(payload.previous.batchSize).toBe(10);
+  });
+
+  it('does nothing when nothing changed', async () => {
+    const res = await call('PUT', '/api/settings', 'Admin', { batchSize: 10 });
+    expect(res.body).toEqual({ unchanged: true });
+    expect(await requests()).toHaveLength(0);
+  });
+});
+
+describe('public endpoints', () => {
+  it('reports degraded health when storage fails', async () => {
+    expect((await call('GET', '/api/health')).body).toEqual({ status: 'ok', storage: true, version: 'test' });
+    store.get = async () => { throw new Error('forbidden'); };
+    expect((await call('GET', '/api/health')).body).toMatchObject({ status: 'degraded', storage: false });
+  });
+
+  it('sets security headers and hides internal errors', async () => {
+    store.list = async () => { throw new Error('secret connection detail'); };
+    const res = await call('GET', '/api/users', 'Reader');
+    expect(res.status).toBe(500);
+    expect(JSON.stringify(res.body)).not.toContain('secret');
+    expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+});

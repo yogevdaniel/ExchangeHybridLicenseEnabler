@@ -1,0 +1,341 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Router, type Request, type Response } from 'express';
+import {
+  RUN_ACTIONS, STATES, USER_ACTIONS,
+  type ActivityPage, type Candidate, type Dashboard, type DirectoryUser, type Me, type Page,
+  type Reports, type RequestView, type Role, type Submitted, type UserRecord, type UserState,
+} from '../../shared/types.ts';
+import { EDITABLE_KEYS, validateSettings, type EditableKey } from '../../shared/settings.ts';
+import { atLeast, highestRole, type Principal, type VerifyToken } from './auth.ts';
+import { AUDIT_CAP, type Repo, type StoredRequest } from './repo.ts';
+import type { Directory, Jobs } from './services.ts';
+import { HttpError, rateLimit } from './security.ts';
+import { guid, ids, intInRange, oneOf, query, REQUEST_ID, text, upns } from './validate.ts';
+
+export interface ApiDeps {
+  verifyToken: VerifyToken;
+  repo: Repo;
+  jobs: Jobs;
+  directory: Directory;
+  now: () => Date;
+}
+
+type User = Principal & { role: Role };
+type Locals = { user: User };
+
+const GROUP_MEMBER_CAP = 1000;
+const SORT_KEYS = ['upn', 'displayName', 'state', 'updatedUtc', 'addedUtc', 'lastCheckedUtc'] as const;
+const REQUEST_TYPES = { dequeue: 'Dequeue', clearBlock: 'ClearBlock', recheck: 'Recheck' } as const;
+const REMEDIATION_ACTIONS = ['Remediated', 'RemediationStopped', 'RemediationError', 'DeletionApproved', 'ApprovalRefused', 'MailboxKept'];
+
+export function requestRowKey(now: Date): string {
+  return `${now.toISOString().replace(/\D/g, '').slice(0, 17)}-${randomBytes(4).toString('hex')}`;
+}
+
+const user = (res: Response) => (res.locals as Locals).user;
+
+function requireRole(role: Role) {
+  return (_req: Request, res: Response, next: (err?: unknown) => void) =>
+    next(atLeast(user(res).role, role) ? undefined : new HttpError(403, 'forbidden', `Requires the ${role} role`));
+}
+
+export function createApiRouter({ verifyToken, repo, jobs, directory, now }: ApiDeps): Router {
+  const api = Router();
+
+  api.use(async (req, res, next) => {
+    const match = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+    if (!match) return next(new HttpError(401, 'unauthorized', 'Missing token'));
+    let principal: Principal;
+    try {
+      principal = await verifyToken(match[1]);
+    } catch {
+      return next(new HttpError(401, 'unauthorized', 'Invalid token'));
+    }
+    const role = highestRole(principal.roles);
+    if (!role) return next(new HttpError(403, 'noAccess', 'No application role is assigned'));
+    (res.locals as Locals).user = { ...principal, role };
+    next();
+  });
+
+  const writeLimit = rateLimit(60, (_req, res) => user(res).oid);
+  api.use((req, res, next) => (req.method === 'GET' ? next() : writeLimit(req, res, next)));
+
+  async function startJob(jobName: string, parameters: Record<string, string>): Promise<boolean> {
+    try {
+      await jobs.start(jobName, parameters);
+      return true;
+    } catch (error) {
+      console.error('Could not start the runbook job:', (error as Error).message);
+      return false;
+    }
+  }
+
+  /** Writes a request row for the engine and starts the runbook to process it. */
+  async function submit(res: Response, type: string, payload: Record<string, unknown>) {
+    const u = user(res);
+    const jobName = randomUUID();
+    const created = now();
+    const requestId = requestRowKey(created);
+    const request: StoredRequest = {
+      type, payload, requestedBy: u.upn, requestedById: u.oid,
+      requestedByRole: u.role === 'Admin' ? 'Admin' : 'Operator',
+      status: 'Pending', createdUtc: created.toISOString(), jobName,
+    };
+    await repo.insertRequest(requestId, request);
+    // If the job cannot start, the next scheduled run still processes the request.
+    const jobStarted = await startJob(jobName, { Action: 'ProcessRequests' });
+    res.status(202).json({ requestId, jobName, jobStarted } satisfies Submitted);
+  }
+
+  async function withStates(users: DirectoryUser[]): Promise<Candidate[]> {
+    const known = new Map((await repo.listUsers()).map((u) => [u.id.toLowerCase(), u]));
+    return users.map((d) => {
+      const record = known.get(d.id.toLowerCase());
+      return { ...d, state: record?.state ?? null, blocked: !!record?.blockReadd };
+    });
+  }
+
+  api.get('/me', (_req, res) => {
+    const { oid, upn, name, role } = user(res);
+    res.json({ oid, upn, name, role } satisfies Me);
+  });
+
+  api.get('/dashboard', async (_req, res) => {
+    const [users, status, settings, recent] = await Promise.all([
+      repo.listUsers(), repo.getStatus(), repo.getSettings(), repo.listAudit({ limit: 10 }),
+    ]);
+    const counts: Dashboard['counts'] = {};
+    for (const u of users) counts[u.state] = (counts[u.state] ?? 0) + 1;
+    const n = (s: UserState) => counts[s] ?? 0;
+    res.json({
+      counts,
+      counters: status.counters,
+      progress: {
+        queued: n('Queued'),
+        added: n('Added'),
+        protected: n('Protected') + n('Migrated'),
+        total: users.length - n('Removed'),
+      },
+      paused: status.paused,
+      pauseReason: status.pauseReason,
+      pausedUtc: status.pausedUtc,
+      alerts: status.alerts,
+      lastRunUtc: status.lastRunUtc,
+      lastRunAction: status.lastRunAction,
+      lastRunResult: status.lastRunResult,
+      nextRunUtc: status.nextRunUtc,
+      mode: settings.mode,
+      recent,
+    } satisfies Dashboard);
+  });
+
+  api.get('/users', async (req, res) => {
+    const search = query(req.query.search).trim().toLowerCase();
+    const state = query(req.query.state);
+    if (state && !STATES.includes(state as UserState)) throw new HttpError(400, 'invalidInput', 'Invalid state');
+    const sort = oneOf(query(req.query.sort) || 'upn', SORT_KEYS, 'sort');
+    const dir = query(req.query.dir) === 'desc' ? -1 : 1;
+    const pageSize = intInRange(req.query.pageSize, 25, 1, 200);
+    const page = intInRange(req.query.page, 1, 1, 100000);
+    const source = query(req.query.source);
+    let users = await repo.listUsers();
+    if (state) users = users.filter((u) => u.state === state);
+    if (source) users = users.filter((u) => u.source === source);
+    if (search) users = users.filter((u) => u.upn.toLowerCase().includes(search) || u.displayName.toLowerCase().includes(search));
+    users.sort((a, b) => dir * String(a[sort] ?? '').localeCompare(String(b[sort] ?? ''), undefined, { sensitivity: 'base' })
+      || a.upn.localeCompare(b.upn));
+    const items = users.slice((page - 1) * pageSize, page * pageSize).map(({ evidence: _, ...u }) => u as UserRecord);
+    res.json({ items, total: users.length, page, pageSize } satisfies Page<UserRecord>);
+  });
+
+  api.get('/users/:id', async (req, res) => {
+    const id = guid(req.params.id);
+    const record = await repo.getUser(id);
+    if (!record) throw new HttpError(404, 'notFound', 'User not found');
+    res.json({ user: record, timeline: await repo.listAudit({ equals: { targetId: record.id }, limit: 500 }) });
+  });
+
+  api.get('/review', async (_req, res) => {
+    const items = (await repo.listUsers())
+      .filter((u) => u.state === 'NeedsReview')
+      .sort((a, b) => String(b.updatedUtc ?? '').localeCompare(String(a.updatedUtc ?? '')));
+    res.json({ items });
+  });
+
+  api.post('/users/actions', requireRole('Operator'), async (req, res) => {
+    const action = oneOf(req.body?.action, USER_ACTIONS, 'action');
+    await submit(res, REQUEST_TYPES[action], { ids: ids(req.body?.ids) });
+  });
+
+  api.get('/candidates/search', requireRole('Operator'), async (req, res) => {
+    const q = text(query(req.query.q).trim(), 'q', 100, 2);
+    res.json({ items: await withStates(await directory.searchUsers(q)) });
+  });
+
+  api.get('/groups/search', requireRole('Operator'), async (req, res) => {
+    const q = text(query(req.query.q).trim(), 'q', 100, 2);
+    res.json({ items: await directory.searchGroups(q) });
+  });
+
+  api.get('/groups/:id/members', requireRole('Operator'), async (req, res) => {
+    const { items, truncated } = await directory.groupMembers(guid(req.params.id), GROUP_MEMBER_CAP);
+    res.json({ items: await withStates(items), truncated });
+  });
+
+  api.post('/candidates/resolve', requireRole('Operator'), async (req, res) => {
+    const requested = upns(req.body?.upns);
+    const found = await directory.findByUpns(requested);
+    const seen = new Set(found.map((u) => u.upn.toLowerCase()));
+    res.json({ items: await withStates(found), unknown: requested.filter((u) => !seen.has(u.toLowerCase())) });
+  });
+
+  api.post('/rollout/preflight', requireRole('Operator'), async (req, res) => {
+    await submit(res, 'Preflight', { ids: ids(req.body?.ids) });
+  });
+
+  api.post('/rollout/queue', requireRole('Operator'), async (req, res) => {
+    await submit(res, 'Queue', { ids: ids(req.body?.ids) });
+  });
+
+  api.get('/requests/:id', async (req, res) => {
+    const id = String(req.params.id);
+    if (!REQUEST_ID.test(id)) throw new HttpError(400, 'invalidInput', 'Invalid request id');
+    const request = await repo.getRequest(id);
+    if (!request) throw new HttpError(404, 'notFound', 'Request not found');
+    let jobStatus: string | null = null;
+    if (request.status === 'Pending' && request.jobName) {
+      jobStatus = await jobs.status(request.jobName).catch(() => null);
+    }
+    res.json({
+      id, type: request.type, status: request.status, result: (request.result ?? null) as RequestView['result'],
+      jobName: request.jobName, jobStatus, createdUtc: request.createdUtc, completedUtc: request.completedUtc,
+    } satisfies RequestView);
+  });
+
+  async function reviewable(id: unknown): Promise<UserRecord> {
+    const record = await repo.getUser(guid(id));
+    if (!record) throw new HttpError(404, 'notFound', 'User not found');
+    if (record.state !== 'NeedsReview') throw new HttpError(409, 'notInReview', 'The user is not waiting for review');
+    return record;
+  }
+
+  api.post('/review/:id/approve', requireRole('Admin'), async (req, res) => {
+    const confirmUpn = text(req.body?.confirmUpn, 'confirmUpn', 320, 1);
+    const record = await reviewable(req.params.id);
+    if (confirmUpn !== record.upn) throw new HttpError(400, 'upnMismatch', 'The user principal name does not match');
+    await submit(res, 'Approve', { id: record.id, confirmUpn });
+  });
+
+  api.post('/review/:id/reject', requireRole('Admin'), async (req, res) => {
+    const note = text(req.body?.note, 'note', 1000);
+    const record = await reviewable(req.params.id);
+    await submit(res, 'Reject', { id: record.id, note });
+  });
+
+  api.post('/run', requireRole('Operator'), async (req, res) => {
+    const action = oneOf(req.body?.action, RUN_ACTIONS, 'action');
+    const jobName = randomUUID();
+    if (!(await startJob(jobName, { Action: action }))) throw new HttpError(502, 'jobStartFailed', 'Could not start the job');
+    res.status(202).json({ jobName });
+  });
+
+  api.get('/jobs/:name', async (req, res) => {
+    const name = guid(req.params.name, 'name');
+    const status = await jobs.status(name);
+    if (status === null) throw new HttpError(404, 'notFound', 'Job not found');
+    res.json({ name, status });
+  });
+
+  api.get('/activity', async (req, res) => {
+    const search = query(req.query.search).trim().toLowerCase();
+    const action = query(req.query.action);
+    const actor = query(req.query.actor).trim().toLowerCase();
+    const result = query(req.query.result);
+    const day = /^\d{4}-\d{2}-\d{2}$/;
+    const from = query(req.query.from);
+    const to = query(req.query.to);
+    if ((from && !day.test(from)) || (to && !day.test(to))) throw new HttpError(400, 'invalidInput', 'Dates must be YYYY-MM-DD');
+    const pageSize = intInRange(req.query.pageSize, 25, 1, 200);
+    const page = intInRange(req.query.page, 1, 1, 100000);
+
+    const all = await repo.listAudit();
+    const items = all.filter((e) =>
+      (!action || e.action === action)
+      && (!result || e.result === result)
+      && (!actor || e.actor.toLowerCase().includes(actor))
+      && (!from || e.timeUtc.slice(0, 10) >= from)
+      && (!to || e.timeUtc.slice(0, 10) <= to)
+      && (!search || [e.targetUpn, e.action, e.details, e.actor].some((v) => v.toLowerCase().includes(search))));
+    res.json({
+      items: items.slice((page - 1) * pageSize, page * pageSize),
+      total: items.length, page, pageSize,
+      actions: [...new Set(all.map((e) => e.action))].sort(),
+      truncated: all.length >= AUDIT_CAP,
+    } satisfies ActivityPage);
+  });
+
+  api.get('/reports', async (_req, res) => {
+    const [metrics, users, audit] = await Promise.all([repo.listMetrics(), repo.listUsers(), repo.listAudit()]);
+    const reasonCounts = new Map<string, number>();
+    for (const u of users) {
+      if (u.state !== 'Blocked') continue;
+      for (const code of new Set(u.reasons.map((r) => r.code))) reasonCounts.set(code, (reasonCounts.get(code) ?? 0) + 1);
+    }
+    res.json({
+      metrics,
+      blockReasons: [...reasonCounts].map(([code, count]) => ({ code, count })).sort((a, b) => b.count - a.count),
+      remediations: audit.filter((e) => REMEDIATION_ACTIONS.includes(e.action)).slice(0, 500),
+    } satisfies Reports);
+  });
+
+  api.get('/settings', async (_req, res) => {
+    res.json(await repo.getSettings());
+  });
+
+  api.put('/settings', requireRole('Admin'), async (req, res) => {
+    const body: unknown = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalidInput', 'Expected an object');
+    const extra = Object.keys(body).filter((k) => !EDITABLE_KEYS.includes(k as EditableKey));
+    if (extra.length) throw new HttpError(400, 'invalidSettings', 'Unknown or read-only settings', extra);
+    const changesIn = body as Record<string, unknown>;
+    const current = await repo.getSettings();
+    const schedule = changesIn.addSchedule;
+    if (schedule !== undefined && (!schedule || typeof schedule !== 'object' || Array.isArray(schedule))) {
+      throw new HttpError(400, 'invalidSettings', 'Invalid settings', ['addSchedule']);
+    }
+    const scheduleIn = schedule as Partial<typeof current.addSchedule> | undefined;
+    const days = Array.isArray(scheduleIn?.days) ? [...scheduleIn.days].sort() : current.addSchedule.days;
+    const merged = {
+      ...current,
+      ...changesIn,
+      addSchedule: {
+        enabled: scheduleIn?.enabled ?? current.addSchedule.enabled,
+        days: scheduleIn?.days !== undefined && !Array.isArray(scheduleIn.days) ? scheduleIn.days : days,
+        time: scheduleIn?.time ?? current.addSchedule.time,
+        timeZone: scheduleIn?.timeZone ?? current.addSchedule.timeZone,
+      },
+    };
+    const invalid = validateSettings(merged);
+    if (invalid.length) throw new HttpError(400, 'invalidSettings', 'Invalid settings', invalid);
+
+    const changed: Record<string, unknown> = {};
+    const previous: Record<string, unknown> = {};
+    for (const key of EDITABLE_KEYS) {
+      previous[key] = current[key];
+      if (JSON.stringify(merged[key]) !== JSON.stringify(current[key])) changed[key] = merged[key];
+    }
+    if (!Object.keys(changed).length) {
+      res.json({ unchanged: true });
+      return;
+    }
+    await submit(res, 'Settings', { ...changed, previous });
+  });
+
+  api.post('/settings/resume', requireRole('Admin'), async (_req, res) => {
+    await submit(res, 'Resume', {});
+  });
+
+  api.use((_req, _res, next) => next(new HttpError(404, 'notFound', 'Not found')));
+
+  return api;
+}

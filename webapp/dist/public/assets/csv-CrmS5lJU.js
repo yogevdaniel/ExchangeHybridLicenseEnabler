@@ -1,0 +1,5 @@
+function e(e){let t=e.replace(/^\uFEFF/,``),n=t.split(/\r?\n/,1)[0],r=n.includes(`,`)?`,`:n.includes(`;`)?`;`:n.includes(`	`)?`	`:`,`,i=[],a=[],o=``,s=!1;for(let e=0;e<t.length;e++){let n=t[e];s?n===`"`&&t[e+1]===`"`?(o+=`"`,e++):n===`"`?s=!1:o+=n:n===`"`&&o===``?s=!0:n===r?(a.push(o),o=``):n===`
+`||n===`\r`?(n===`\r`&&t[e+1]===`
+`&&e++,a.push(o),i.push(a),a=[],o=``):o+=n}return(o!==``||a.length)&&(a.push(o),i.push(a)),i.filter(e=>e.some(e=>e.trim()))}function t(t){let n=e(t),r=(n[0]?.map(e=>e.trim().toLowerCase())??[]).indexOf(`upn`),i=(r>=0?n.slice(1):n).map(e=>(e[Math.max(r,0)]??``).trim()).filter(Boolean),a=new Map,o=[];for(let e of i)/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(e)&&e.length<=320?a.set(e.toLowerCase(),e):o.push(e);return{upns:[...a.values()],invalid:o}}var n=/^[=+\-@\t\r\n]/;function r(e){if(e==null)return``;let t=String(e);return`"${(typeof e==`string`&&n.test(t)?`'${t}`:t).replaceAll(`"`,`""`)}"`}function i(e,t){return`﻿`+[e,...t].map(e=>e.map(r).join(`,`)).join(`\r
+`)+`\r
+`}export{i as n,t};

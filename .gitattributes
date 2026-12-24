@@ -1,0 +1,3 @@
+* text=auto
+webapp/dist/** -text linguist-generated
+infra/main.json linguist-generated

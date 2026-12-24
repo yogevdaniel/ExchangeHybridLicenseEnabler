@@ -1,0 +1,40 @@
+{
+  "name": "exlic-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Management UI for ExchangeHybridLicenseEnabler",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "dev": "tsx watch --clear-screen=false --include server --exclude client server/src/dev.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p client/tsconfig.json"
+  },
+  "dependencies": {
+    "@azure/data-tables": "^13.3.2",
+    "@azure/identity": "^4.14.1",
+    "express": "^5.3.0",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "@azure/msal-browser": "^5.31.2",
+    "@azure/msal-react": "^5.9.0",
+    "@fluentui/react-components": "^9.75.3",
+    "@fluentui/react-icons": "^2.0.348",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

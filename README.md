@@ -1,0 +1,149 @@
+# ExchangeHybridLicenseEnabler
+
+> License Exchange hybrid users gradually, **without creating duplicate cloud mailboxes**.
+
+## Disclaimer
+
+> [!WARNING]
+> **For lab and demonstration use only. Unofficial, and without any warranty.**
+>
+> - This is **not** a Microsoft product. It is not endorsed, supported or serviced by Microsoft.
+> - It is provided **"as is"**, with no warranty of any kind, express or implied.
+> - The authors accept **no liability** for damage, data loss (including deleted mailboxes), service disruption or cost.
+> - It grants permissions in your tenant and can **permanently delete cloud mailboxes**. Review the code and test in a non-production lab. **Use at your own risk.**
+>
+> <p dir="rtl">לשימוש במעבדה בלבד. פרויקט לא רשמי, שאינו מוצר של Microsoft ואינו נתמך על ידה. ניתן "כמות שהוא", ללא כל אחריות. השימוש על אחריות המשתמש בלבד.</p>
+
+![Dashboard](docs/images/dashboard.png)
+
+## The problem
+
+In Exchange hybrid, a synced user whose mailbox is still on-premises can receive an **Exchange Online license and also get a new cloud mailbox**. This happens when the cloud object has no `ExchangeGuid` (the on-premises mailbox GUID), or has a previous cloud mailbox. The user then has two mailboxes, which breaks mail flow and migration.
+
+## The solution
+
+```mermaid
+flowchart LR
+    Q[Queued users] --> P{Preflight}
+    P -- unsafe --> B[Blocked, with reason and suggested fix]
+    P -- safe --> G[Add to licensed group] --> M{Monitor}
+    M -- no cloud mailbox --> OK[Protected]
+    M -- migrated --> MG[Never deleted]
+    M -- empty duplicate --> R[Remove safely and record evidence]
+    M -- anything uncertain --> RV[Admin review]
+```
+
+- **Preflight** adds a user to the licensed group only if it is synced, has a usage location, is a `MailUser` with a non-empty `ExchangeGuid`, has no current or previous cloud mailbox, and has no Exchange plan from elsewhere.
+- **Gradual rollout** with batch size, schedule, daily maximum and a **circuit breaker**.
+- **Monitoring** records the `ExchangeGuid` baseline and checks members, more often while they are new.
+- **Remediation** deletes only empty duplicates with a different GUID, no migration, no hold and no user content. Everything uncertain waits for an Admin.
+- **Web app** (English/Hebrew with RTL, light/dark) for rollout, review, activity log, reports and settings.
+
+### Safety guarantees
+
+- A migrated mailbox (same GUID, or a migration or move request exists) is **never** deleted.
+- A legal hold is **never** bypassed, even with Admin approval.
+- Users added to the group outside the app are never deleted automatically.
+- Deletion needs an empty mailbox, or an Admin who types the user's address to approve.
+- A failed safety check always means "do not delete".
+
+## Screenshots
+
+_Shown with fictitious demo data._
+
+| Review queue with evidence (dark) | Hebrew, right-to-left |
+|---|---|
+| ![Review queue](docs/images/review.png) | ![Users in Hebrew](docs/images/users.png) |
+
+![Rollout wizard](docs/images/rollout.png)
+
+## Built with
+
+PowerShell 7.4 on Azure Automation, Azure App Service (React, Fluent UI v9, Node), Azure Storage tables, Bicep, Microsoft Graph and Exchange Online PowerShell. Managed identities only, with no stored secrets or shared keys. See [Architecture](docs/ARCHITECTURE.md).
+
+## Verification status
+
+11 of the 12 required scenarios were verified live in a lab. A healthy synced hybrid user could not be produced there (no Exchange schema), so that scenario is covered by automated tests only. Details and other untested paths are in [Test results](docs/TEST-RESULTS.md).
+
+Start in `ReportOnly` or `ApprovalRequired` mode, and read the [disclaimer](#disclaimer).
+
+## Requirements
+
+- PowerShell 7.4 or later on the admin machine. No Node, build tools or GitHub access needed.
+- Entra ID: Global Administrator, or Privileged Role Administrator + Exchange Administrator + (Cloud) Application Administrator + Groups Administrator + License Administrator.
+- Azure: Owner on the subscription (or resource group), or Contributor + User Access Administrator.
+- A license with a mailbox plan and free seats. Entra ID P1 for the scoped group permission (a fallback exists).
+- Exchange hybrid with `msExchMailboxGuid` synced to Entra ID.
+
+## Deploy
+
+### One command: download, extract and deploy
+
+Paste into PowerShell on Windows. It installs the GitHub CLI and PowerShell 7 with `winget` if they are missing, asks you to sign in to GitHub in the browser if needed (this repository is private), downloads the latest release and starts the deployment.
+
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  $repo = 'yogevdaniel/ExchangeHybridLicenseEnabler'
+  foreach ($tool in @{ Name = 'gh'; Id = 'GitHub.cli'; Path = "$env:ProgramFiles\GitHub CLI" }, @{ Name = 'pwsh'; Id = 'Microsoft.PowerShell'; Path = "$env:ProgramFiles\PowerShell\7" }) {
+    if (-not (Get-Command $tool.Name -ErrorAction SilentlyContinue)) {
+      winget install --id $tool.Id --exact --source winget --accept-source-agreements --accept-package-agreements
+      $env:Path += ";$($tool.Path)"
+    }
+  }
+  cmd /c "gh repo view $repo >nul 2>&1"
+  if ($LASTEXITCODE) { gh auth login --hostname github.com --git-protocol https --web }
+  $dir = "$HOME\ExLicEnabler\$(Get-Date -Format yyyyMMdd-HHmmss)"
+  gh release download --repo $repo --pattern '*.zip' --dir $dir
+  if ($LASTEXITCODE) { throw "Download failed. Sign in with a GitHub account that can access $repo." }
+  $zip = Get-ChildItem $dir -Filter *.zip
+  Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dir
+  Set-Location "$dir\$($zip.BaseName)"
+  Get-ChildItem -Recurse -File | Unblock-File
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\Deploy-ExLicEnabler.ps1
+}
+```
+
+The files and the deployment log stay in `%USERPROFILE%\ExLicEnabler\<timestamp>\`.
+
+### From a downloaded ZIP
+
+Extract the release ZIP and run in `pwsh`:
+
+```powershell
+Get-ChildItem -Recurse | Unblock-File
+./Deploy-ExLicEnabler.ps1 -WhatIf   # preview, changes nothing
+./Deploy-ExLicEnabler.ps1
+```
+
+The script signs you in (MFA supported), shows the tenant and permissions, asks for the subscription, region, group, license, schedule and first web Admin, then deploys and runs a health check. It is safe to rerun after a failure or as an upgrade.
+
+Unattended: copy `deploy.parameters.sample.json`, edit it and add `-ParameterFile params.json -Force`. Certificate app-only sign-in: `-TenantId -ApplicationId -CertificateThumbprint`.
+
+## Remove
+
+```powershell
+./Remove-ExLicEnabler.ps1 -ResourceGroup rg-exlic -NamePrefix exlic
+```
+
+It removes only what the deployment created. Removing the group license or deleting the group removes members' licenses, so both are asked separately (`-RemoveGroupLicense`, `-RemoveGroup` for unattended runs).
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Permissions](docs/PERMISSIONS.md)
+- [Operations and troubleshooting](docs/OPERATIONS.md)
+- [Decisions and lab findings](docs/DECISIONS.md)
+- [Test results](docs/TEST-RESULTS.md)
+
+## Develop
+
+```powershell
+Invoke-Pester tests                                  # Pester 5+
+Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+cd webapp; npm install; npm test; npm run build      # commit webapp/dist
+az bicep build --file infra/main.bicep --outfile infra/main.json
+./scripts/New-ExLicRelease.ps1 -Version 1.0.0
+```
+
+`cd webapp; npm run dev` starts the UI with fake data (`?role=Reader|Operator|Admin`).

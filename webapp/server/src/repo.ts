@@ -1,0 +1,138 @@
+import type { AuditEntry, Metric, Reason, Settings, Status, UserRecord } from '../../shared/types.ts';
+import { DEFAULT_SETTINGS } from '../../shared/settings.ts';
+import { fromRow, toRow, type Row } from './rows.ts';
+
+export interface ListQuery {
+  partitionKey: string;
+  equals?: Record<string, string>;
+  limit?: number;
+}
+
+/** Rows within a partition are returned in ascending RowKey order, as Azure Tables does. */
+export interface TableStore {
+  get(table: string, partitionKey: string, rowKey: string): Promise<Row | null>;
+  list(table: string, query: ListQuery): Promise<Row[]>;
+  insert(table: string, row: Row): Promise<void>;
+}
+
+export interface StoredRequest {
+  type: string;
+  payload: Record<string, unknown>;
+  requestedBy: string;
+  requestedById: string;
+  requestedByRole: 'Admin' | 'Operator';
+  status: 'Pending' | 'Done' | 'Failed';
+  createdUtc: string;
+  jobName: string;
+  completedUtc?: string;
+  result?: unknown;
+}
+
+export const AUDIT_MONTHS = 12;
+export const AUDIT_CAP = 20000;
+
+// PowerShell can write a single element instead of an array, or [null] for an empty one.
+const list = <T>(value: unknown): T[] => (Array.isArray(value) ? value : value == null ? [] : [value]).filter((v) => v != null) as T[];
+const str = (value: unknown): string => (value == null ? '' : String(value));
+
+const reasons = (value: unknown): Reason[] =>
+  list<Reason>(value).map((r) => ({ code: str(r.code), args: list<unknown>(r.args).map(str), message: str(r.message), fix: str(r.fix) }));
+
+function normalizeUser(user: UserRecord): UserRecord {
+  const e = user.evidence;
+  return {
+    ...user,
+    displayName: str(user.displayName) || str(user.upn),
+    source: user.source === 'Outside' ? 'Outside' : 'App',
+    reasons: reasons(user.reasons),
+    evidence: e
+      ? { ...e, folders: list(e.folders), holds: list(e.holds), licenseSources: list(e.licenseSources), errors: list(e.errors) }
+      : null,
+  };
+}
+
+export function monthPartitions(now: Date, count = AUDIT_MONTHS): string[] {
+  return Array.from({ length: count }, (_, i) =>
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1)).toISOString().slice(0, 7));
+}
+
+function toAudit(row: Row): AuditEntry {
+  return {
+    id: `${row.partitionKey}_${row.rowKey}`,
+    timeUtc: str(row.timeUtc), actor: str(row.actor), actorType: str(row.actorType), action: str(row.action),
+    targetId: str(row.targetId), targetUpn: str(row.targetUpn), result: str(row.result), details: str(row.details),
+    before: str(row.before), after: str(row.after), runId: str(row.runId),
+  };
+}
+
+export function createRepo(store: TableStore, now: () => Date = () => new Date()) {
+  const readConfig = async <T>(key: 'settings' | 'status') => fromRow<T>(await store.get('config', 'config', key));
+
+  return {
+    async ping() {
+      await store.get('config', 'config', 'settings');
+    },
+
+    async getSettings(): Promise<Settings> {
+      const stored = (await readConfig<Partial<Settings>>('settings')) ?? {};
+      const schedule = { ...DEFAULT_SETTINGS.addSchedule, ...(stored.addSchedule ?? {}) };
+      return { ...DEFAULT_SETTINGS, ...stored, addSchedule: { ...schedule, days: list<number>(schedule.days).map(Number) } };
+    },
+
+    async getStatus(): Promise<Status> {
+      const s = (await readConfig<Partial<Status>>('status')) ?? {};
+      return {
+        ...s,
+        paused: s.paused === true,
+        pauseReason: str(s.pauseReason),
+        alerts: list<Status['alerts'][number]>(s.alerts).map((a) => ({ ...a, args: list<unknown>(a.args).map(str) })),
+        counters: { prevented: Number(s.counters?.prevented ?? 0), remediated: Number(s.counters?.remediated ?? 0) },
+      };
+    },
+
+    async listUsers(): Promise<UserRecord[]> {
+      const rows = await store.list('users', { partitionKey: 'user' });
+      return rows.map((r) => fromRow<UserRecord>(r)).filter((u): u is UserRecord => !!u).map(normalizeUser);
+    },
+
+    async getUser(id: string): Promise<UserRecord | null> {
+      const user = fromRow<UserRecord>(await store.get('users', 'user', id));
+      return user ? normalizeUser(user) : null;
+    },
+
+    /** Newest first. Partitions are months and RowKeys are reverse time. */
+    async listAudit(options: { limit?: number; equals?: Record<string, string> } = {}): Promise<AuditEntry[]> {
+      const limit = options.limit ?? AUDIT_CAP;
+      const months = monthPartitions(now());
+      const query = (partitionKey: string, max: number) => store.list('audit', { partitionKey, equals: options.equals, limit: max });
+      const rows: Row[] = [];
+      if (limit < 100) {
+        for (const month of months) {
+          rows.push(...(await query(month, limit - rows.length)));
+          if (rows.length >= limit) break;
+        }
+      } else {
+        for (const part of await Promise.all(months.map((m) => query(m, limit)))) rows.push(...part);
+      }
+      return rows.slice(0, limit).map(toAudit);
+    },
+
+    async listMetrics(): Promise<Metric[]> {
+      const rows = await store.list('metrics', { partitionKey: 'metrics' });
+      return rows.map((r) => fromRow<Metric>(r)).filter((m): m is Metric => !!m).sort((a, b) => a.date.localeCompare(b.date));
+    },
+
+    async insertRequest(rowKey: string, request: StoredRequest) {
+      await store.insert('requests', toRow('req', rowKey, request, { status: request.status }));
+    },
+
+    async getRequest(rowKey: string): Promise<StoredRequest | null> {
+      const row = await store.get('requests', 'req', rowKey);
+      const data = fromRow<StoredRequest>(row);
+      if (!data) return null;
+      return { ...data, status: (str(row!.status) || data.status) as StoredRequest['status'] };
+    },
+  };
+}
+
+export type Repo = ReturnType<typeof createRepo>;

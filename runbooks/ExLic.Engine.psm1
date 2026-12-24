@@ -1,0 +1,1352 @@
+#Requires -Version 7.4
+# ExchangeHybridLicenseEnabler engine. Decision logic is kept separate from the I/O adapters so tests can fake them.
+$ErrorActionPreference = 'Stop'
+
+$script:Ctx = @{
+    StorageAccount     = $null
+    Organization       = $null
+    ManagedGroupId     = $null
+    RunId              = [guid]::NewGuid().ToString()
+    Tokens             = @{}
+    Skus               = $null
+    OrgConfig          = $null
+    MigrationUsers     = $null
+    LockETag           = $null
+}
+
+# Service plans that provision a mailbox. Foundation, Analytics and Archive plans do not.
+$script:MailboxPlanNames = @(
+    'EXCHANGE_S_STANDARD', 'EXCHANGE_S_ENTERPRISE', 'EXCHANGE_S_DESKLESS', 'EXCHANGE_S_ESSENTIALS',
+    'EXCHANGE_B_STANDARD', 'EXCHANGE_L_STANDARD', 'EXCHANGE_STANDARD_ALUMNI',
+    'EXCHANGE_S_STANDARD_GOV', 'EXCHANGE_S_ENTERPRISE_GOV', 'EXCHANGE_S_DESKLESS_GOV'
+)
+
+# Folder types that exist or get system items in a mailbox nobody has used.
+$script:SystemFolderTypes = @(
+    'Root', 'Audits', 'CalendarLogging', 'RecoverableItemsRoot', 'RecoverableItemsVersions',
+    'RecoverableItemsPurges', 'RecoverableItemsDiscoveryHolds', 'RecoverableItemsSubstrateHolds',
+    'SyncIssues', 'Conflicts', 'LocalFailures', 'ServerFailures', 'Calendaring', 'RecipientCache',
+    'QuickContacts', 'ImContactList', 'GalContacts', 'MyContacts', 'Companies', 'OrganizationalContacts',
+    'PeopleCentricConversationBuddies', 'YammerRoot', 'YammerFeeds', 'YammerInbound', 'YammerOutbound'
+)
+$script:SystemFolderPaths = @(
+    '/Top of Information Store', '/Audits', '/Versions', '/Purges',
+    '/Calendar Logging', '/DiscoveryHolds', '/SubstrateHolds', '/Conversation Action Settings',
+    '/Quick Step Settings', '/Suggested Contacts', '/Files', '/Yammer Root', '/Working Set',
+    '/ExternalContacts', '/PersonMetadata', '/Social Activity Notifications'
+)
+
+#region Defaults and text
+
+function Get-ExLicDefaultSettings {
+    [ordered]@{
+        mode                    = 'Auto'
+        groupId                 = $script:Ctx.ManagedGroupId
+        groupName               = ''
+        skuId                   = ''
+        skuPartNumber           = ''
+        batchSize               = 10
+        maxPerDay               = 50
+        addSchedule             = [ordered]@{ enabled = $true; days = @(0, 1, 2, 3, 4); time = '09:00'; timeZone = 'Asia/Jerusalem' }
+        monitorIntervalMinutes  = 30
+        protectedIntervalHours  = 6
+        observationHours        = 72
+        circuitBreakerThreshold = 3
+        treatOrgRetentionAsHold = $true
+        remediationTimeoutHours = 48
+        theme                   = 'system'
+        language                = 'en'
+    }
+}
+
+$script:ReasonText = @{
+    NotFound                = @('The user was not found in Entra ID.', 'Check the user principal name.')
+    NotSynced               = @('The user is not synced from on-premises.', 'Only synced hybrid users can be added. Check Entra Connect scoping.')
+    NoUsageLocation         = @('UsageLocation is not set.', 'Set the usage location on the user.')
+    NotMailUser             = @('The user is not a MailUser in Exchange Online (current type: {0}).', 'Verify the on-premises mailbox is synced with Exchange hybrid attributes (Enable-RemoteMailbox or hybrid sync).')
+    NoExchangeGuid          = @('ExchangeGuid is empty, so licensing would create a duplicate cloud mailbox.', 'Sync msExchMailboxGuid from on-premises (Exchange hybrid in Entra Connect), or set it with Set-RemoteMailbox -ExchangeGuid on-premises.')
+    CloudMailboxExists      = @('An active cloud mailbox already exists.', 'Investigate the existing mailbox before licensing.')
+    SoftDeletedMailbox      = @('A soft-deleted cloud mailbox exists for this user.', 'Restore or permanently remove it, then clear previous mailbox info.')
+    PreviousMailbox         = @('The user has a previous cloud mailbox marker ({0}).', 'After confirming no data is needed, run Set-User -PermanentlyClearPreviousMailboxInfo (irreversible).')
+    OtherExchangeSource     = @('An Exchange plan is already assigned from another source: {0}.', 'Remove the other Exchange plan assignment before adding the user.')
+    NoSeat                  = @('No license seat is available for {0}.', 'Free or buy a license seat.')
+    BlockedAfterRemediation = @('A duplicate mailbox was remediated for this user.', 'An Operator must clear the block after fixing the root cause.')
+    CheckFailed             = @('A safety check could not be completed: {0}', 'Retry. If it persists, check engine permissions and Exchange health.')
+    GuidMatchesBaseline     = @('The mailbox GUID equals the baseline GUID: the mailbox was migrated.', '')
+    MigrationExists         = @('A migration or move request exists for the user.', '')
+    NoBaseline              = @('There is no baseline ExchangeGuid for this user.', 'Review the mailbox before deciding.')
+    AddedOutside            = @('The user was added to the group outside this application.', 'Review the mailbox before deciding.')
+    Hold                    = @('A hold applies to the mailbox: {0}.', 'Never delete a mailbox on hold. Review with compliance.')
+    UserContent             = @('The mailbox contains user content ({0} items).', 'Export or move the content before approving deletion.')
+    Duplicate               = @('A new cloud mailbox with a different GUID and no user content was created.', '')
+    RemediationTimeout      = @('Remediation did not finish in time (step {0}).', 'Check the user in Exchange Online, then approve again.')
+    ApprovalRequired        = @('Remediation mode requires approval.', 'An Admin can approve the deletion in the review queue.')
+}
+
+function New-ExLicReason {
+    param([Parameter(Mandatory)][string]$Code, [object[]]$Arguments = @())
+    $text = $script:ReasonText[$Code]
+    if (-not $text) { $text = @($Code, '') }
+    [ordered]@{
+        code      = $Code
+        args      = @($Arguments | ForEach-Object { [string]$_ })
+        message   = if ($Arguments.Count) { $text[0] -f $Arguments } else { $text[0] }
+        fix       = $text[1]
+    }
+}
+
+#endregion
+
+#region Pure decision logic
+
+function Get-ExLicExchangeSources {
+    <# Returns the license assignments that give the user a mailbox-provisioning Exchange plan. #>
+    param($User, [object[]]$Skus)
+    $skuById = @{}
+    foreach ($s in $Skus) { $skuById[[string]$s.skuId] = $s }
+    foreach ($state in @($User.licenseAssignmentStates)) {
+        if (-not $state -or $state.state -eq 'Error' -or $state.state -eq 'Disabled') { continue }
+        $sku = $skuById[[string]$state.skuId]
+        if (-not $sku) { continue }
+        $disabled = @($state.disabledPlans | ForEach-Object { [string]$_ })
+        $plans = @($sku.servicePlans | Where-Object {
+                $script:MailboxPlanNames -contains $_.servicePlanName -and $disabled -notcontains [string]$_.servicePlanId
+            })
+        if ($plans.Count) {
+            [pscustomobject]@{
+                skuId         = [string]$state.skuId
+                skuPartNumber = [string]$sku.skuPartNumber
+                groupId       = if ($state.assignedByGroup) { [string]$state.assignedByGroup } else { $null }
+                plans         = @($plans.servicePlanName)
+            }
+        }
+    }
+}
+
+function Format-ExLicSource {
+    param($Source)
+    if ($Source.groupId) { "$($Source.skuPartNumber) via group $($Source.groupId)" } else { "$($Source.skuPartNumber) assigned directly" }
+}
+
+function Test-ExLicGuid {
+    param($Value)
+    [bool]($Value -and ([string]$Value) -ne [guid]::Empty.ToString())
+}
+
+function Test-ExLicPreflight {
+    <# Pure evaluation of the preflight rules. $Facts comes from Get-ExLicUserFacts. #>
+    param($Facts, [string]$ManagedGroupId, [string]$TargetSkuName, [int]$AvailableSeats, $State)
+    $reasons = [System.Collections.Generic.List[object]]::new()
+    if (-not $Facts.user) { return , @((New-ExLicReason NotFound)) }
+    if ($Facts.errors.Count) { $reasons.Add((New-ExLicReason CheckFailed @($Facts.errors -join '; '))) }
+    if ($State -and $State.blockReadd) { $reasons.Add((New-ExLicReason BlockedAfterRemediation)) }
+    if (-not $Facts.user.onPremisesSyncEnabled) { $reasons.Add((New-ExLicReason NotSynced)) }
+    if (-not $Facts.user.usageLocation) { $reasons.Add((New-ExLicReason NoUsageLocation)) }
+    $mbx = $Facts.mailbox
+    if ($mbx) {
+        if ($mbx.hasMailbox) { $reasons.Add((New-ExLicReason CloudMailboxExists)) }
+        elseif ($mbx.recipientType -ne 'MailUser') { $reasons.Add((New-ExLicReason NotMailUser @($(if ($mbx.recipientType) { $mbx.recipientType } else { 'none' })))) }
+        if (-not $mbx.hasMailbox -and -not (Test-ExLicGuid $mbx.exchangeGuid)) { $reasons.Add((New-ExLicReason NoExchangeGuid)) }
+        if ($mbx.softDeleted) { $reasons.Add((New-ExLicReason SoftDeletedMailbox)) }
+        if ($mbx.previousType -and $mbx.previousType -ne 'None') { $reasons.Add((New-ExLicReason PreviousMailbox @($mbx.previousType))) }
+    }
+    $other = @($Facts.sources | Where-Object { $_.groupId -ne $ManagedGroupId })
+    if ($other.Count) { $reasons.Add((New-ExLicReason OtherExchangeSource @(($other | ForEach-Object { Format-ExLicSource $_ }) -join ', '))) }
+    if ($AvailableSeats -le 0 -and -not @($Facts.sources | Where-Object { $_.groupId -eq $ManagedGroupId }).Count) {
+        $reasons.Add((New-ExLicReason NoSeat @($TargetSkuName)))
+    }
+    return , $reasons.ToArray()
+}
+
+function Get-ExLicClassification {
+    <#
+      Classifies a group member that has a cloud mailbox. Migration evidence wins over everything else,
+      and anything uncertain is never deleted automatically.
+    #>
+    param($Facts, [string]$BaselineGuid, [bool]$AddedOutside, [bool]$TreatOrgRetentionAsHold = $true)
+    $mbx = $Facts.mailbox
+    if (-not $mbx -or -not $mbx.hasMailbox) { return [pscustomobject]@{ classification = 'NoMailbox'; reasons = @() } }
+    if ((Test-ExLicGuid $BaselineGuid) -and [string]$mbx.exchangeGuid -eq $BaselineGuid) {
+        return [pscustomobject]@{ classification = 'Migrated'; reasons = @((New-ExLicReason GuidMatchesBaseline)) }
+    }
+    if ($Facts.migration) {
+        return [pscustomobject]@{ classification = 'Migrated'; reasons = @((New-ExLicReason MigrationExists)) }
+    }
+    $reasons = @()
+    if ($Facts.errors.Count) { $reasons += New-ExLicReason CheckFailed @($Facts.errors -join '; ') }
+    if (-not (Test-ExLicGuid $BaselineGuid)) { $reasons += New-ExLicReason NoBaseline }
+    if ($AddedOutside) { $reasons += New-ExLicReason AddedOutside }
+    $holds = @(Get-ExLicHolds -Mailbox $mbx -OrgHolds $Facts.orgHolds -TreatOrgRetentionAsHold $TreatOrgRetentionAsHold)
+    if ($holds.Count) { $reasons += New-ExLicReason Hold @($holds -join ', ') }
+    if (-not $Facts.content) { $reasons += New-ExLicReason CheckFailed @('mailbox content was not evaluated') }
+    elseif ($Facts.content.hasUserContent) { $reasons += New-ExLicReason UserContent @($Facts.content.userItems) }
+    if ($reasons.Count) { return [pscustomobject]@{ classification = 'Uncertain'; reasons = $reasons } }
+    [pscustomobject]@{ classification = 'Duplicate'; reasons = @((New-ExLicReason Duplicate)) }
+}
+
+function Get-ExLicHolds {
+    param($Mailbox, [string[]]$OrgHolds = @(), [bool]$TreatOrgRetentionAsHold = $true)
+    if (-not $Mailbox) { return }
+    if ($Mailbox.litigationHold) { 'LitigationHold' }
+    foreach ($h in @($Mailbox.inPlaceHolds)) { if ($h -and -not ([string]$h).StartsWith('-')) { "InPlaceHold:$h" } }
+    if ($Mailbox.complianceTagHold) { 'ComplianceTagHold' }
+    if ($Mailbox.delayHold) { 'DelayHold' }
+    if ($TreatOrgRetentionAsHold) {
+        $excluded = @($Mailbox.inPlaceHolds | Where-Object { ([string]$_).StartsWith('-mbx') } | ForEach-Object { ([string]$_).Substring(1).Split(':')[0] })
+        foreach ($h in @($OrgHolds)) {
+            if ($h -and ([string]$h).StartsWith('mbx')) {
+                $id = ([string]$h).Split(':')[0]
+                if ($excluded -notcontains $id) { "OrgRetention:$id" }
+            }
+        }
+    }
+}
+
+function Get-ExLicContentSummary {
+    <# Decides whether a mailbox holds anything beyond what Exchange creates by default. #>
+    param([object[]]$Folders)
+    $userItems = 0
+    $details = [System.Collections.Generic.List[string]]::new()
+    $size = [long]0
+    foreach ($f in @($Folders)) {
+        if (-not $f) { continue }
+        # New mailboxes hold hidden system items (for example one in Calendar), so only visible items count.
+        $count = if ($null -ne $f.VisibleItemsInFolder) { [int]$f.VisibleItemsInFolder } else { [int]$f.ItemsInFolder }
+        $path = [string]$f.FolderPath
+        if ($count -le 0) { continue }
+        if ($script:SystemFolderTypes -contains [string]$f.FolderType) { continue }
+        if ($script:SystemFolderPaths | Where-Object { $path -eq $_ -or $path.StartsWith("$_/") }) { continue }
+        $userItems += $count
+        $details.Add("$path=$count")
+        if ($f.FolderSize -match '\(([\d,]+) bytes\)') { $size += [long]($Matches[1] -replace ',') }
+    }
+    [pscustomobject]@{ hasUserContent = ($userItems -gt 0); userItems = $userItems; userBytes = $size; folders = $details.ToArray() }
+}
+
+function Test-ExLicBatchDue {
+    param($Settings, [datetime]$NowUtc, [string]$LastBatchDate)
+    $schedule = $Settings.addSchedule
+    if (-not $schedule.enabled) { return $false }
+    $tz = [TimeZoneInfo]::FindSystemTimeZoneById($schedule.timeZone)
+    $local = [TimeZoneInfo]::ConvertTimeFromUtc($NowUtc, $tz)
+    if (@($schedule.days | ForEach-Object { [int]$_ }) -notcontains [int]$local.DayOfWeek) { return $false }
+    $start = $local.Date.Add([TimeSpan]::Parse($schedule.time))
+    if ($local -lt $start) { return $false }
+    return $LastBatchDate -ne $local.ToString('yyyy-MM-dd')
+}
+
+function Get-ExLicLocalDate {
+    param($Settings, [datetime]$NowUtc)
+    $tz = [TimeZoneInfo]::FindSystemTimeZoneById($Settings.addSchedule.timeZone)
+    [TimeZoneInfo]::ConvertTimeFromUtc($NowUtc, $tz).ToString('yyyy-MM-dd')
+}
+
+function Test-ExLicUserDue {
+    <# New users are checked on every run, settled users on the regular interval. #>
+    param($State, $Settings, [datetime]$NowUtc)
+    if ($State.state -in 'Added', 'Duplicate', 'NeedsReview') { return $true }
+    if (-not $State.lastCheckedUtc) { return $true }
+    return ($NowUtc - ([datetime]$State.lastCheckedUtc).ToUniversalTime()).TotalHours -ge [double]$Settings.protectedIntervalHours
+}
+
+function Test-ExLicSettings {
+    param($Settings)
+    $errors = @()
+    if ($Settings.mode -notin 'Auto', 'ApprovalRequired', 'ReportOnly') { $errors += 'mode' }
+    if ([int]$Settings.batchSize -lt 1 -or [int]$Settings.batchSize -gt 1000) { $errors += 'batchSize' }
+    if ([int]$Settings.maxPerDay -lt 1 -or [int]$Settings.maxPerDay -gt 10000) { $errors += 'maxPerDay' }
+    if ([int]$Settings.observationHours -lt 1 -or [int]$Settings.observationHours -gt 720) { $errors += 'observationHours' }
+    if ([int]$Settings.protectedIntervalHours -lt 1 -or [int]$Settings.protectedIntervalHours -gt 168) { $errors += 'protectedIntervalHours' }
+    if ([int]$Settings.circuitBreakerThreshold -lt 0 -or [int]$Settings.circuitBreakerThreshold -gt 1000) { $errors += 'circuitBreakerThreshold' }
+    if ([int]$Settings.remediationTimeoutHours -lt 1 -or [int]$Settings.remediationTimeoutHours -gt 720) { $errors += 'remediationTimeoutHours' }
+    if ($Settings.addSchedule.time -notmatch '^([01]\d|2[0-3]):[0-5]\d$') { $errors += 'addSchedule.time' }
+    if (@($Settings.addSchedule.days | Where-Object { [int]$_ -lt 0 -or [int]$_ -gt 6 }).Count) { $errors += 'addSchedule.days' }
+    try { $null = [TimeZoneInfo]::FindSystemTimeZoneById([string]$Settings.addSchedule.timeZone) } catch { $errors += 'addSchedule.timeZone' }
+    if ($Settings.theme -notin 'system', 'light', 'dark') { $errors += 'theme' }
+    if ($Settings.language -notin 'en', 'he') { $errors += 'language' }
+    return , $errors
+}
+
+#endregion
+
+#region REST and token adapters
+
+function Get-ExLicAccessToken {
+    param([Parameter(Mandatory)][string]$Resource)
+    $cached = $script:Ctx.Tokens[$Resource]
+    if ($cached -and $cached.expires -gt [datetime]::UtcNow.AddMinutes(5)) { return $cached.token }
+    if (-not $env:IDENTITY_ENDPOINT) { throw 'No managed identity endpoint is available.' }
+    $uri = "$($env:IDENTITY_ENDPOINT)?resource=$([uri]::EscapeDataString($Resource))&api-version=2019-08-01"
+    $r = Invoke-RestMethod -Uri $uri -Headers @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER; Metadata = 'True' }
+    $script:Ctx.Tokens[$Resource] = @{ token = $r.access_token; expires = [datetime]::UtcNow.AddMinutes(45) }
+    $r.access_token
+}
+
+function Invoke-ExLicWebRequest {
+    <# Invoke-WebRequest with bounded retry for throttling and transient failures. #>
+    param([string]$Method, [string]$Uri, [hashtable]$Headers, $Body)
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $params = @{ Method = $Method; Uri = $Uri; Headers = $Headers; SkipHttpErrorCheck = $false }
+            if ($null -ne $Body) { $params.Body = $Body; $params.ContentType = 'application/json;charset=utf-8' }
+            return Invoke-WebRequest @params
+        } catch {
+            $status = [int]($_.Exception.Response.StatusCode ?? 0)
+            if ($attempt -ge 5 -or -not ($status -eq 429 -or $status -ge 500 -or $status -eq 0)) { throw }
+            Start-Sleep -Seconds ([math]::Min(60, [math]::Pow(2, $attempt)))
+        }
+    }
+}
+
+function Invoke-ExLicGraph {
+    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, $Body)
+    $uri = if ($Path -like 'https://*') { $Path } else { "https://graph.microsoft.com/v1.0/$Path" }
+    $headers = @{ Authorization = "Bearer $(Get-ExLicAccessToken 'https://graph.microsoft.com/')" }
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 -Compress } else { $null }
+    $r = Invoke-ExLicWebRequest -Method $Method -Uri $uri -Headers $headers -Body $json
+    if ($r.Content) { $r.Content | ConvertFrom-Json }
+}
+
+#endregion
+
+#region Table storage
+
+function Get-ExLicTableHeaders {
+    @{
+        Authorization        = "Bearer $(Get-ExLicAccessToken 'https://storage.azure.com/')"
+        'x-ms-version'       = '2020-12-06'
+        'x-ms-date'          = [datetime]::UtcNow.ToString('R')
+        Accept               = 'application/json;odata=nometadata'
+        DataServiceVersion   = '3.0;NetFx'
+        MaxDataServiceVersion = '3.0;NetFx'
+    }
+}
+
+function Get-ExLicTableUri {
+    param([string]$Table, [string]$PartitionKey, [string]$RowKey)
+    $base = "https://$($script:Ctx.StorageAccount).table.core.windows.net/$Table"
+    if (-not $PartitionKey) { return $base }
+    "$base(PartitionKey='$([uri]::EscapeDataString($PartitionKey.Replace("'", "''")))',RowKey='$([uri]::EscapeDataString($RowKey.Replace("'", "''")))')"
+}
+
+function Get-ExLicEntity {
+    param([string]$Table, [string]$PartitionKey, [string]$RowKey)
+    try {
+        $r = Invoke-ExLicWebRequest -Method GET -Uri (Get-ExLicTableUri $Table $PartitionKey $RowKey) -Headers (Get-ExLicTableHeaders)
+    } catch {
+        if ([int]($_.Exception.Response.StatusCode ?? 0) -eq 404) { return $null }
+        throw
+    }
+    $entity = $r.Content | ConvertFrom-Json -AsHashtable
+    $entity['etag'] = [string]($r.Headers['ETag'] | Select-Object -First 1)
+    $entity
+}
+
+function Get-ExLicEntities {
+    param([string]$Table, [string]$Filter)
+    $next = ''
+    do {
+        $uri = "$(Get-ExLicTableUri $Table)()"
+        $query = @()
+        if ($Filter) { $query += '$filter=' + [uri]::EscapeDataString($Filter) }
+        if ($next) { $query += $next }
+        if ($query) { $uri += '?' + ($query -join '&') }
+        $r = Invoke-ExLicWebRequest -Method GET -Uri $uri -Headers (Get-ExLicTableHeaders)
+        ($r.Content | ConvertFrom-Json -AsHashtable).value
+        $pk = [string]($r.Headers['x-ms-continuation-NextPartitionKey'] | Select-Object -First 1)
+        $rk = [string]($r.Headers['x-ms-continuation-NextRowKey'] | Select-Object -First 1)
+        $next = if ($pk) { "NextPartitionKey=$([uri]::EscapeDataString($pk))" + $(if ($rk) { "&NextRowKey=$([uri]::EscapeDataString($rk))" }) } else { '' }
+    } while ($next)
+}
+
+function Set-ExLicEntity {
+    <# Upsert by default. -InsertOnly fails on existing rows, -ETag performs an optimistic update. #>
+    param([string]$Table, [hashtable]$Entity, [string]$ETag, [switch]$InsertOnly)
+    $headers = Get-ExLicTableHeaders
+    $body = $Entity | ConvertTo-Json -Depth 5 -Compress
+    if ($InsertOnly) {
+        $headers['Prefer'] = 'return-no-content'
+        $r = Invoke-ExLicWebRequest -Method POST -Uri (Get-ExLicTableUri $Table) -Headers $headers -Body $body
+    } else {
+        if ($ETag) { $headers['If-Match'] = $ETag }
+        $r = Invoke-ExLicWebRequest -Method PUT -Uri (Get-ExLicTableUri $Table $Entity.PartitionKey $Entity.RowKey) -Headers $headers -Body $body
+    }
+    [string]($r.Headers['ETag'] | Select-Object -First 1)
+}
+
+function ConvertTo-ExLicRow {
+    <# Stores an object as JSON, split into chunks because a table string property is limited to 64 KB. #>
+    param([string]$PartitionKey, [string]$RowKey, $Data, [hashtable]$Columns = @{})
+    $row = @{ PartitionKey = $PartitionKey; RowKey = $RowKey }
+    foreach ($k in $Columns.Keys) { $row[$k] = $Columns[$k] }
+    $json = $Data | ConvertTo-Json -Depth 12 -Compress
+    $size = 30000
+    $i = 0
+    for ($offset = 0; $offset -lt $json.Length; $offset += $size) {
+        $name = if ($i) { "data$i" } else { 'data' }
+        $row[$name] = $json.Substring($offset, [math]::Min($size, $json.Length - $offset))
+        $i++
+    }
+    $row
+}
+
+function ConvertFrom-ExLicRow {
+    param($Row)
+    if (-not $Row) { return $null }
+    $json = [string]$Row['data']
+    for ($i = 1; $Row["data$i"]; $i++) { $json += $Row["data$i"] }
+    if (-not $json) { return $null }
+    $json | ConvertFrom-Json -AsHashtable
+}
+
+#endregion
+
+#region State repository
+
+function Get-ExLicSettings {
+    $stored = ConvertFrom-ExLicRow (Get-ExLicEntity 'config' 'config' 'settings')
+    $settings = Get-ExLicDefaultSettings
+    if ($stored) { foreach ($k in $stored.Keys) { $settings[$k] = $stored[$k] } }
+    $settings
+}
+
+function Save-ExLicSettings {
+    param($Settings)
+    $null = Set-ExLicEntity 'config' (ConvertTo-ExLicRow 'config' 'settings' $Settings)
+}
+
+function Get-ExLicStatus {
+    $s = ConvertFrom-ExLicRow (Get-ExLicEntity 'config' 'config' 'status')
+    if (-not $s) { $s = @{ paused = $false; alerts = @(); counters = @{ prevented = 0; remediated = 0 } } }
+    if (-not $s.counters) { $s.counters = @{ prevented = 0; remediated = 0 } }
+    $s
+}
+
+function Save-ExLicStatus {
+    param($Status)
+    $null = Set-ExLicEntity 'config' (ConvertTo-ExLicRow 'config' 'status' $Status)
+}
+
+function Get-ExLicUserState {
+    param([string]$Id)
+    ConvertFrom-ExLicRow (Get-ExLicEntity 'users' 'user' $Id)
+}
+
+function Get-ExLicUserStates {
+    @(Get-ExLicEntities 'users' "PartitionKey eq 'user'") | ForEach-Object { ConvertFrom-ExLicRow $_ } | Where-Object { $_ }
+}
+
+function Save-ExLicUserState {
+    param([Parameter(Mandatory)]$State)
+    $State['updatedUtc'] = (Get-ExLicNow).ToString('o')
+    $columns = @{ state = [string]$State.state; upn = [string]$State.upn }
+    $null = Set-ExLicEntity 'users' (ConvertTo-ExLicRow 'user' $State.id $State $columns)
+}
+
+function Get-ExLicNow { [datetime]::UtcNow }
+
+function Write-ExLicAudit {
+    param(
+        [Parameter(Mandatory)][string]$Action, $Target, [string]$Result = 'Success', [string]$Details = '',
+        $Before, $After, [string]$Actor = 'engine', [string]$ActorType = 'engine'
+    )
+    $now = Get-ExLicNow
+    $ticks = 9999999999999 - [DateTimeOffset]::new($now, [TimeSpan]::Zero).ToUnixTimeMilliseconds()
+    $trim = { param($v) if ($null -eq $v) { '' } else { $s = if ($v -is [string]) { $v } else { $v | ConvertTo-Json -Depth 8 -Compress }; if ($s.Length -gt 30000) { $s.Substring(0, 30000) } else { $s } } }
+    $entity = @{
+        PartitionKey = $now.ToString('yyyy-MM')
+        RowKey       = '{0:D13}-{1}' -f $ticks, [guid]::NewGuid().ToString('N').Substring(0, 8)
+        timeUtc      = $now.ToString('o')
+        actor        = $Actor
+        actorType    = $ActorType
+        action       = $Action
+        targetId     = [string]$Target.id
+        targetUpn    = [string]$Target.upn
+        result       = $Result
+        details      = & $trim $Details
+        before       = & $trim $Before
+        after        = & $trim $After
+        runId        = $script:Ctx.RunId
+    }
+    $null = Set-ExLicEntity 'audit' $entity -InsertOnly
+    Write-Output "AUDIT $Action $($Target.upn) $Result $Details" | Out-String | Write-Verbose
+}
+
+function Enter-ExLicLock {
+    <# A lease row prevents two jobs from changing state at the same time. A killed job's lease expires. #>
+    param([int]$TtlMinutes = 15, [int]$WaitSeconds = 1000)
+    $deadline = (Get-ExLicNow).AddSeconds($WaitSeconds)
+    while ($true) {
+        $row = @{ PartitionKey = 'lock'; RowKey = 'engine'; owner = $script:Ctx.RunId; expiresUtc = (Get-ExLicNow).AddMinutes($TtlMinutes).ToString('o') }
+        $current = Get-ExLicEntity 'locks' 'lock' 'engine'
+        try {
+            if (-not $current) {
+                $script:Ctx.LockETag = Set-ExLicEntity 'locks' $row -InsertOnly
+                return $true
+            }
+            if (-not $current.owner -or $current.owner -eq $script:Ctx.RunId -or ([datetime]$current.expiresUtc).ToUniversalTime() -lt (Get-ExLicNow)) {
+                $script:Ctx.LockETag = Set-ExLicEntity 'locks' $row -ETag $current.etag
+                return $true
+            }
+        } catch {
+            if ([int]($_.Exception.Response.StatusCode ?? 0) -notin 409, 412) { throw }
+        }
+        if ((Get-ExLicNow) -ge $deadline) { return $false }
+        Start-Sleep -Seconds 20
+    }
+}
+
+function Update-ExLicLock {
+    param([int]$TtlMinutes = 15)
+    $current = Get-ExLicEntity 'locks' 'lock' 'engine'
+    if (-not $current -or $current.owner -ne $script:Ctx.RunId) { throw 'The engine lock was lost; stopping to avoid overlapping runs.' }
+    $null = Set-ExLicEntity 'locks' @{ PartitionKey = 'lock'; RowKey = 'engine'; owner = $script:Ctx.RunId; expiresUtc = (Get-ExLicNow).AddMinutes($TtlMinutes).ToString('o') } -ETag $current.etag
+}
+
+function Exit-ExLicLock {
+    $current = Get-ExLicEntity 'locks' 'lock' 'engine'
+    if ($current -and $current.owner -eq $script:Ctx.RunId) {
+        $null = Set-ExLicEntity 'locks' @{ PartitionKey = 'lock'; RowKey = 'engine'; owner = ''; expiresUtc = (Get-ExLicNow).ToString('o') } -ETag $current.etag
+    }
+}
+
+#endregion
+
+#region Directory adapters
+
+function Get-ExLicDirectoryUser {
+    param([Parameter(Mandatory)][string]$Id)
+    $select = 'id,userPrincipalName,displayName,onPremisesSyncEnabled,usageLocation,accountEnabled,licenseAssignmentStates'
+    try { Invoke-ExLicGraph -Path "users/$([uri]::EscapeDataString($Id))?`$select=$select" }
+    catch { if ([int]($_.Exception.Response.StatusCode ?? 0) -eq 404) { $null } else { throw } }
+}
+
+function Get-ExLicSkus {
+    if (-not $script:Ctx.Skus) { $script:Ctx.Skus = @((Invoke-ExLicGraph -Path 'subscribedSkus').value) }
+    $script:Ctx.Skus
+}
+
+function Get-ExLicGroupMembers {
+    param([string]$GroupId)
+    $path = "groups/$GroupId/members/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999"
+    while ($path) {
+        $r = Invoke-ExLicGraph -Path $path
+        $r.value
+        $path = $r.'@odata.nextLink'
+    }
+}
+
+function Test-ExLicGroupMember {
+    param([string]$GroupId, [string]$UserId)
+    [bool](@(Get-ExLicGroupMembers $GroupId) | Where-Object { $_.id -eq $UserId })
+}
+
+function Add-ExLicGroupMember {
+    param([string]$GroupId, [string]$UserId)
+    try {
+        $null = Invoke-ExLicGraph -Method POST -Path "groups/$GroupId/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$UserId" }
+    } catch {
+        if ($_.ErrorDetails.Message -notmatch 'already exist') { throw }
+    }
+}
+
+function Remove-ExLicGroupMember {
+    param([string]$GroupId, [string]$UserId)
+    try { $null = Invoke-ExLicGraph -Method DELETE -Path "groups/$GroupId/members/$UserId/`$ref" }
+    catch { if ([int]($_.Exception.Response.StatusCode ?? 0) -ne 404) { throw } }
+}
+
+#endregion
+
+#region Exchange adapters
+
+function Connect-ExLicExchange {
+    param([string]$Organization)
+    Import-Module ExchangeOnlineManagement
+    Connect-ExchangeOnline -ManagedIdentity -Organization $Organization -ShowBanner:$false -CommandName @(
+        'Get-Recipient', 'Get-User', 'Get-Mailbox', 'Get-MailUser', 'Get-MailboxStatistics', 'Get-MailboxFolderStatistics',
+        'Get-MigrationUser', 'Get-MoveRequest', 'Get-OrganizationConfig', 'Get-PendingDelicenseUser', 'Expedite-Delicensing', 'Set-User'
+    )
+}
+
+function Invoke-ExLicExo {
+    <# Runs an Exchange cmdlet and returns $null when the object does not exist; other errors propagate. #>
+    param([scriptblock]$Command)
+    try { & $Command }
+    catch {
+        if ($_.Exception.Message -match "couldn't be found|couldn't find|isn't found|not found|No such request exists|ManagementObjectNotFoundException|RecipientNotFound|couldn't be performed because object") { $null }
+        else { throw }
+    }
+}
+
+function Get-ExLicOrgConfig {
+    if (-not $script:Ctx.OrgConfig) {
+        $o = Get-OrganizationConfig -ErrorAction Stop
+        $script:Ctx.OrgConfig = [pscustomobject]@{
+            holds                = @($o.InPlaceHolds)
+            delayedDelicensing   = ([string]($o.DelayedDelicensingEnabledState ?? $o.DelayedDelicensingEnabled)) -match '^(True|Enabled)'
+        }
+    }
+    $script:Ctx.OrgConfig
+}
+
+function ConvertTo-ExLicMailbox {
+    param($Mailbox)
+    [pscustomobject]@{
+        exchangeGuid      = [string]$Mailbox.ExchangeGuid
+        litigationHold    = [bool]$Mailbox.LitigationHoldEnabled
+        inPlaceHolds      = @($Mailbox.InPlaceHolds | ForEach-Object { [string]$_ })
+        complianceTagHold = [bool]$Mailbox.ComplianceTagHoldApplied
+        delayHold         = [bool]($Mailbox.DelayHoldApplied -or $Mailbox.DelayReleaseHoldApplied)
+    }
+}
+
+function Get-ExLicMailboxState {
+    <# Normalized Exchange Online view of a user. #>
+    param([Parameter(Mandatory)][string]$Identity, [string]$ObjectId)
+    $user = Invoke-ExLicExo { Get-User -Identity $Identity -ErrorAction Stop }
+    $recipient = Invoke-ExLicExo { Get-Recipient -Identity $Identity -ErrorAction Stop }
+    $type = [string]($recipient.RecipientTypeDetails ?? $user.RecipientTypeDetails)
+    $hasMailbox = $type -like '*Mailbox' -and $type -notlike 'Remote*'
+    $state = [ordered]@{
+        recipientType     = $type
+        hasMailbox        = $hasMailbox
+        exchangeGuid      = [string]$recipient.ExchangeGuid
+        previousType      = [string]$user.PreviousRecipientTypeDetails
+        softDeleted       = $false
+        softDeletedHolds  = @()
+        litigationHold    = $false
+        inPlaceHolds      = @()
+        complianceTagHold = $false
+        delayHold         = $false
+    }
+    if ($hasMailbox) {
+        $m = ConvertTo-ExLicMailbox (Get-Mailbox -Identity $Identity -ErrorAction Stop)
+        foreach ($p in $m.PSObject.Properties) { $state[$p.Name] = $p.Value }
+    } elseif ($type -eq 'MailUser' -and -not (Test-ExLicGuid $state.exchangeGuid)) {
+        $mu = Invoke-ExLicExo { Get-MailUser -Identity $Identity -ErrorAction Stop }
+        $state.exchangeGuid = [string]$mu.ExchangeGuid
+    }
+    if ($ObjectId) {
+        $soft = @(Invoke-ExLicExo { Get-Mailbox -SoftDeletedMailbox -Filter "ExternalDirectoryObjectId -eq '$ObjectId'" -ErrorAction Stop } | Where-Object { $_ })
+        if ($soft.Count) {
+            $state.softDeleted = $true
+            $state.softDeletedHolds = @($soft | ForEach-Object {
+                    $sm = ConvertTo-ExLicMailbox $_
+                    Get-ExLicHolds -Mailbox $sm -TreatOrgRetentionAsHold $false
+                })
+        }
+    }
+    [pscustomobject]$state
+}
+
+function Get-ExLicMailboxContent {
+    param([Parameter(Mandatory)][string]$Identity)
+    $folders = @(Get-MailboxFolderStatistics -Identity $Identity -ErrorAction Stop)
+    $recoverable = @(Get-MailboxFolderStatistics -Identity $Identity -FolderScope RecoverableItems -ErrorAction Stop)
+    $seen = @{}
+    $all = foreach ($f in @($folders) + @($recoverable)) {
+        $key = [string]$f.FolderPath
+        if (-not $seen[$key]) { $seen[$key] = $true; $f }
+    }
+    $summary = Get-ExLicContentSummary -Folders $all
+    $stats = Invoke-ExLicExo { Get-MailboxStatistics -Identity $Identity -ErrorAction Stop }
+    $summary | Add-Member totalItems ([int]$stats.ItemCount) -PassThru | Add-Member totalSize ([string]$stats.TotalItemSize) -PassThru
+}
+
+function Get-ExLicMigration {
+    param([string]$Upn)
+    if ($null -eq $script:Ctx.MigrationUsers) {
+        $script:Ctx.MigrationUsers = @(Get-MigrationUser -ResultSize Unlimited -ErrorAction Stop)
+    }
+    $hit = $script:Ctx.MigrationUsers | Where-Object { [string]$_.Identity -eq $Upn -or [string]$_.EmailAddress -eq $Upn } | Select-Object -First 1
+    if ($hit) { return "MigrationUser:$($hit.Status)" }
+    $move = Invoke-ExLicExo { Get-MoveRequest -Identity $Upn -ErrorAction Stop }
+    if ($move) { return "MoveRequest:$($move.Status)" }
+    $null
+}
+
+function Clear-ExLicPreviousMailbox {
+    param([string]$Identity)
+    Set-User -Identity $Identity -PermanentlyClearPreviousMailboxInfo -Confirm:$false -ErrorAction Stop
+}
+
+function Get-ExLicPendingDelicense {
+    param([string]$Identity)
+    Invoke-ExLicExo { Get-PendingDelicenseUser -Identity $Identity -ErrorAction Stop }
+}
+
+function Start-ExLicExpediteDelicensing {
+    param([string]$Identity)
+    Expedite-Delicensing -Identity $Identity -ErrorAction Stop | Out-Null
+}
+
+#endregion
+
+#region Facts
+
+function Get-ExLicUserFacts {
+    <# Collects everything needed for decisions. Failed checks are recorded, never ignored. #>
+    param([Parameter(Mandatory)][string]$Id, [switch]$IncludeContent)
+    $facts = [pscustomobject]@{ user = $null; sources = @(); mailbox = $null; migration = $null; content = $null; orgHolds = @(); errors = @() }
+    $facts.user = Get-ExLicDirectoryUser -Id $Id
+    if (-not $facts.user) { return $facts }
+    $upn = [string]$facts.user.userPrincipalName
+    $facts.sources = @(Get-ExLicExchangeSources -User $facts.user -Skus (Get-ExLicSkus))
+    try { $facts.mailbox = Get-ExLicMailboxState -Identity $upn -ObjectId $facts.user.id }
+    catch { $facts.errors += "mailbox state: $($_.Exception.Message)" }
+    if ($facts.mailbox -and $facts.mailbox.hasMailbox) {
+        try { $facts.migration = Get-ExLicMigration -Upn $upn } catch { $facts.errors += "migration status: $($_.Exception.Message)" }
+        try { $facts.orgHolds = @((Get-ExLicOrgConfig).holds) } catch { $facts.errors += "organization holds: $($_.Exception.Message)" }
+        if ($IncludeContent) {
+            try { $facts.content = Get-ExLicMailboxContent -Identity $upn } catch { $facts.errors += "content: $($_.Exception.Message)" }
+        }
+    }
+    $facts
+}
+
+function Get-ExLicSeats {
+    param([string]$SkuId)
+    $sku = Get-ExLicSkus | Where-Object { [string]$_.skuId -eq $SkuId }
+    if (-not $sku) { return 0 }
+    [int]$sku.prepaidUnits.enabled + [int]$sku.prepaidUnits.warning - [int]$sku.consumedUnits
+}
+
+function New-ExLicUserRecord {
+    param($User, [string]$State, [string]$Source = 'App')
+    @{
+        id = [string]$User.id; upn = [string]($User.userPrincipalName ?? $User.upn); displayName = [string]$User.displayName
+        state = $State; source = $Source; reasons = @(); baselineExchangeGuid = ''; exchangeGuid = ''; recipientType = ''
+        classification = ''; evidence = $null; remediationStep = ''; blockReadd = $false; approvedBy = ''
+    }
+}
+
+function Invoke-ExLicPreflightCheck {
+    param([string]$Id, $Settings, $State, [int]$SeatOffset = 0)
+    $facts = Get-ExLicUserFacts -Id $Id
+    $seats = (Get-ExLicSeats $Settings.skuId) - $SeatOffset
+    $reasons = Test-ExLicPreflight -Facts $facts -ManagedGroupId $Settings.groupId -TargetSkuName $Settings.skuPartNumber -AvailableSeats $seats -State $State
+    [pscustomobject]@{
+        id = [string]($facts.user.id ?? $Id); upn = [string]$facts.user.userPrincipalName; displayName = [string]$facts.user.displayName
+        passed = ($reasons.Count -eq 0); reasons = @($reasons); exchangeGuid = [string]$facts.mailbox.exchangeGuid
+        recipientType = [string]$facts.mailbox.recipientType
+    }
+}
+
+#endregion
+
+#region Additions
+
+function Invoke-ExLicAddBatch {
+    param($Settings, $Status, [switch]$Force)
+    $now = Get-ExLicNow
+    if ($Status.paused) { Write-Output 'Additions are paused by the circuit breaker.'; return }
+    if (-not $Force -and -not (Test-ExLicBatchDue -Settings $Settings -NowUtc $now -LastBatchDate $Status.lastBatchDate)) { return }
+    $today = Get-ExLicLocalDate -Settings $Settings -NowUtc $now
+    if ($Status.addedDate -ne $today) { $Status.addedDate = $today; $Status.addedToday = 0 }
+    $allowed = [math]::Min([int]$Settings.batchSize, [int]$Settings.maxPerDay - [int]$Status.addedToday)
+    if (-not $Force) { $Status.lastBatchDate = $today }
+    if ($allowed -le 0) { return }
+    $queued = @(Get-ExLicUserStates | Where-Object { $_.state -eq 'Queued' } | Sort-Object { $_.queuedUtc })
+    $added = 0
+    foreach ($record in $queued) {
+        if ($added -ge $allowed) { break }
+        Update-ExLicLock
+        # Preflight runs again right before the add; the newly added users have not consumed seats yet.
+        $check = Invoke-ExLicPreflightCheck -Id $record.id -Settings $Settings -State $record -SeatOffset $added
+        if (-not $check.passed) {
+            $before = $record.state
+            $record.state = 'Blocked'; $record.reasons = @($check.reasons)
+            Add-ExLicPreventedCount -Status $Status -Record $record
+            Save-ExLicUserState $record
+            Write-ExLicAudit -Action 'PreflightBlocked' -Target $record -Before @{ state = $before } -After @{ state = 'Blocked' } -Details (($check.reasons.message) -join ' ')
+            continue
+        }
+        # Persist the baseline before the change so an interrupted run never loses it.
+        $record.baselineExchangeGuid = $check.exchangeGuid
+        $record.exchangeGuid = $check.exchangeGuid
+        $record.recipientType = $check.recipientType
+        Save-ExLicUserState $record
+        Add-ExLicGroupMember -GroupId $Settings.groupId -UserId $record.id
+        $record.state = 'Added'; $record.addedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
+        Save-ExLicUserState $record
+        Write-ExLicAudit -Action 'AddedToGroup' -Target $record -After @{ state = 'Added'; baselineExchangeGuid = $check.exchangeGuid; groupId = $Settings.groupId }
+        $added++
+        $Status.addedToday = [int]$Status.addedToday + 1
+    }
+    Write-Output "Added $added user(s) to the managed group."
+}
+
+function Add-ExLicPreventedCount {
+    param($Status, $Record)
+    $codes = @($Record.reasons | ForEach-Object { $_.code })
+    if (-not $Record.countedPrevented -and ($codes | Where-Object { $_ -in 'NoExchangeGuid', 'PreviousMailbox', 'SoftDeletedMailbox', 'NotMailUser' })) {
+        $Record.countedPrevented = $true
+        $Status.counters.prevented = [int]$Status.counters.prevented + 1
+    }
+}
+
+#endregion
+
+#region Monitoring
+
+function Invoke-ExLicMonitor {
+    <# Phase 1: detect and classify every due member. Nothing destructive happens here. #>
+    param($Settings, $Status, [string[]]$OnlyIds)
+    $now = Get-ExLicNow
+    $members = @(Get-ExLicGroupMembers $Settings.groupId)
+    $memberIds = @{}
+    foreach ($m in $members) { $memberIds[[string]$m.id] = $m }
+    $records = @{}
+    foreach ($r in @(Get-ExLicUserStates)) { $records[$r.id] = $r }
+
+    # Members that left the group outside this application.
+    foreach ($r in @($records.Values)) {
+        if ($r.state -in 'Added', 'Protected', 'Migrated', 'Duplicate', 'NeedsReview' -and -not $memberIds[$r.id] -and -not $r.remediationStep -and -not $r.removedByEngine) {
+            $before = $r.state
+            $r.state = 'Removed'; Save-ExLicUserState $r
+            Write-ExLicAudit -Action 'RemovedFromGroupExternally' -Target $r -Before @{ state = $before } -After @{ state = 'Removed' }
+        }
+    }
+
+    $detected = [System.Collections.Generic.List[object]]::new()
+    foreach ($m in $members) {
+        $record = $records[[string]$m.id]
+        if (-not $record -or $record.state -in 'Queued', 'Blocked', 'Removed', 'Remediated') {
+            # A queued user with a saved baseline was added by a run that stopped before recording it.
+            $source = if ($record -and $record.state -eq 'Queued' -and $record.baselineExchangeGuid) { 'App' } else { 'Outside' }
+            $previous = $record.state
+            if (-not $record) { $record = New-ExLicUserRecord -User $m -State 'Added' -Source $source }
+            $record.state = 'Added'; $record.source = $source; $record.addedUtc = $now.ToString('o'); $record.removedByEngine = $false
+            if ($source -eq 'Outside') {
+                $record.baselineExchangeGuid = ''
+                $record.reasons = @((New-ExLicReason AddedOutside))
+                Write-ExLicAudit -Action 'DetectedOutsideAddition' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; source = $source }
+            } else {
+                $record.reasons = @()
+                Write-ExLicAudit -Action 'AddedToGroup' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; recovered = $true }
+            }
+            Save-ExLicUserState $record
+        }
+        if ($record.remediationStep -or $record.approvedBy -or $record.state -eq 'Kept') { continue }
+        if ($OnlyIds -and $OnlyIds -notcontains $record.id) { continue }
+        if (-not $OnlyIds -and -not (Test-ExLicUserDue -State $record -Settings $Settings -NowUtc $now)) { continue }
+        Update-ExLicLock
+
+        $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
+        $record.lastCheckedUtc = (Get-ExLicNow).ToString('o')
+        if ($facts.mailbox) {
+            $record.recipientType = [string]$facts.mailbox.recipientType
+            $record.exchangeGuid = [string]$facts.mailbox.exchangeGuid
+        }
+        $result = Get-ExLicClassification -Facts $facts -BaselineGuid $record.baselineExchangeGuid -AddedOutside ($record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
+        $before = @{ state = $record.state; classification = $record.classification }
+
+        switch ($result.classification) {
+            'NoMailbox' {
+                if ($record.state -in 'Duplicate', 'NeedsReview') {
+                    $record.state = 'Added'; $record.classification = ''; $record.reasons = @()
+                    Write-ExLicAudit -Action 'MailboxNoLongerPresent' -Target $record -Before $before -After @{ state = 'Added' }
+                }
+                if ($record.state -eq 'Added' -and $record.addedUtc -and $facts.errors.Count -eq 0 -and
+                    ($now - ([datetime]$record.addedUtc).ToUniversalTime()).TotalHours -ge [double]$Settings.observationHours) {
+                    $record.state = 'Protected'; $record.protectedUtc = $now.ToString('o'); $record.reasons = @()
+                    Write-ExLicAudit -Action 'Protected' -Target $record -Before $before -After @{ state = 'Protected' }
+                }
+            }
+            'Migrated' {
+                if ($record.state -ne 'Migrated') {
+                    $record.state = 'Migrated'; $record.classification = 'Migrated'; $record.reasons = @($result.reasons)
+                    Write-ExLicAudit -Action 'ClassifiedMigrated' -Target $record -Before $before -After @{ state = 'Migrated'; exchangeGuid = $record.exchangeGuid } -Details ($result.reasons.message -join ' ')
+                }
+            }
+            default {
+                $record.evidence = New-ExLicEvidence -Facts $facts -Record $record
+                $record.reasons = @($result.reasons)
+                $isNew = $record.classification -ne $result.classification
+                $record.classification = $result.classification
+                if ($result.classification -eq 'Duplicate') {
+                    if ($Settings.mode -eq 'ApprovalRequired') {
+                        $record.state = 'NeedsReview'; $record.reasons += New-ExLicReason ApprovalRequired
+                    } else {
+                        $record.state = 'Duplicate'
+                    }
+                    if ($isNew) { $detected.Add($record) }
+                } else {
+                    $record.state = 'NeedsReview'
+                }
+                if ($isNew) {
+                    Write-ExLicAudit -Action "Classified$($result.classification)" -Target $record -Before $before -After @{ state = $record.state; evidence = $record.evidence } -Details ($result.reasons.message -join ' ')
+                }
+            }
+        }
+        Save-ExLicUserState $record
+    }
+
+    if ($detected.Count -gt [int]$Settings.circuitBreakerThreshold -and -not $Status.paused) {
+        $Status.paused = $true
+        $Status.pauseReason = "$($detected.Count) duplicate mailboxes detected in one run (threshold $($Settings.circuitBreakerThreshold))."
+        $Status.pausedUtc = $now.ToString('o')
+        Write-ExLicAudit -Action 'CircuitBreakerTripped' -Target @{} -Result 'Success' -Details $Status.pauseReason
+    }
+}
+
+function New-ExLicEvidence {
+    param($Facts, $Record)
+    $mbx = $Facts.mailbox
+    [ordered]@{
+        capturedUtc    = (Get-ExLicNow).ToString('o')
+        baselineGuid   = [string]$Record.baselineExchangeGuid
+        currentGuid    = [string]$mbx.exchangeGuid
+        itemCount      = $Facts.content.totalItems
+        userItems      = $Facts.content.userItems
+        size           = $Facts.content.totalSize
+        folders        = @($Facts.content.folders)
+        holds          = @(Get-ExLicHolds -Mailbox $mbx -OrgHolds $Facts.orgHolds)
+        licenseSources = @($Facts.sources | ForEach-Object { Format-ExLicSource $_ })
+        migration      = $Facts.migration
+        errors         = @($Facts.errors)
+    }
+}
+
+#endregion
+
+#region Remediation
+
+function Set-ExLicNeedsReview {
+    param($Record, $Reason)
+    $before = @{ state = $Record.state; step = $Record.remediationStep }
+    $Record.state = 'NeedsReview'; $Record.reasons = @($Reason); $Record.remediationStep = ''; $Record.approvedBy = ''
+    Save-ExLicUserState $Record
+    Write-ExLicAudit -Action 'RemediationStopped' -Target $Record -Result 'Skipped' -Before $before -After @{ state = 'NeedsReview' } -Details $Reason.message
+}
+
+function Test-ExLicRemediationSafety {
+    <# Re-checked immediately before every destructive step. Approval never overrides a hold or a migration. #>
+    param($Facts, $Record, $Settings)
+    if ($Facts.errors.Count) { return New-ExLicReason CheckFailed @($Facts.errors -join '; ') }
+    if (-not $Facts.mailbox.hasMailbox) { return $null }
+    $result = Get-ExLicClassification -Facts $Facts -BaselineGuid $Record.baselineExchangeGuid -AddedOutside ($Record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
+    if ($result.classification -eq 'Migrated') { return $result.reasons[0] }
+    $hold = @($result.reasons | Where-Object { $_.code -eq 'Hold' })
+    if ($hold.Count) { return $hold[0] }
+    if (-not $Record.approvedBy -and $result.classification -ne 'Duplicate') { return $result.reasons[0] }
+    $null
+}
+
+function Invoke-ExLicRemediationStep {
+    <# Runs one step. Returns $true to continue with the next step, $false to wait for a later run. #>
+    param($Record, $Settings, $Status)
+    $step = $Record.remediationStep
+    switch ($step) {
+        'Evidence' {
+            $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
+            $problem = Test-ExLicRemediationSafety -Facts $facts -Record $Record -Settings $Settings
+            if ($problem) { Set-ExLicNeedsReview $Record $problem; return $false }
+            if ($facts.mailbox.hasMailbox) { $Record.evidence = New-ExLicEvidence -Facts $facts -Record $Record }
+            $Record.remediationStep = 'RemoveFromGroup'
+            Save-ExLicUserState $Record
+            Write-ExLicAudit -Action 'EvidenceRecorded' -Target $Record -After $Record.evidence
+        }
+        'RemoveFromGroup' {
+            $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
+            $problem = Test-ExLicRemediationSafety -Facts $facts -Record $Record -Settings $Settings
+            if ($problem) { Set-ExLicNeedsReview $Record $problem; return $false }
+            Remove-ExLicGroupMember -GroupId $Settings.groupId -UserId $Record.id
+            $Record.removedByEngine = $true
+            $Record.remediationStep = 'VerifyNoOtherPlan'
+            Save-ExLicUserState $Record
+            Write-ExLicAudit -Action 'RemovedFromGroup' -Target $Record -Before @{ member = $true } -After @{ member = $false }
+        }
+        'VerifyNoOtherPlan' {
+            $user = Get-ExLicDirectoryUser -Id $Record.id
+            if (-not $user) { Set-ExLicNeedsReview $Record (New-ExLicReason NotFound); return $false }
+            $sources = @(Get-ExLicExchangeSources -User $user -Skus (Get-ExLicSkus))
+            $other = @($sources | Where-Object { $_.groupId -ne $Settings.groupId })
+            if ($other.Count) {
+                Set-ExLicNeedsReview $Record (New-ExLicReason OtherExchangeSource @(($other | ForEach-Object { Format-ExLicSource $_ }) -join ', '))
+                return $false
+            }
+            if ($sources.Count) { return $false }
+            $Record.remediationStep = 'Delicensing'
+            Save-ExLicUserState $Record
+        }
+        'Delicensing' {
+            if ((Get-ExLicOrgConfig).delayedDelicensing) {
+                if (Get-ExLicPendingDelicense -Identity $Record.upn) {
+                    if (-not $Record.expedited) {
+                        Start-ExLicExpediteDelicensing -Identity $Record.upn
+                        $Record.expedited = $true
+                        Save-ExLicUserState $Record
+                        Write-ExLicAudit -Action 'ExpeditedDelicensing' -Target $Record
+                    }
+                    return $false
+                }
+            }
+            $Record.remediationStep = 'WaitForMailUser'
+            Save-ExLicUserState $Record
+        }
+        'WaitForMailUser' {
+            $mbx = Get-ExLicMailboxState -Identity $Record.upn -ObjectId $Record.id
+            if ($mbx.hasMailbox) { return $false }
+            if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
+            $Record.remediationStep = 'ClearPreviousInfo'
+            Save-ExLicUserState $Record
+        }
+        'ClearPreviousInfo' {
+            $mbx = Get-ExLicMailboxState -Identity $Record.upn -ObjectId $Record.id
+            if ($mbx.hasMailbox) { $Record.remediationStep = 'WaitForMailUser'; Save-ExLicUserState $Record; return $false }
+            if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
+            if ((Get-ExLicMigration -Upn $Record.upn)) { Set-ExLicNeedsReview $Record (New-ExLicReason MigrationExists); return $false }
+            if (($mbx.previousType -and $mbx.previousType -ne 'None') -or $mbx.softDeleted) {
+                Clear-ExLicPreviousMailbox -Identity $Record.upn
+                Write-ExLicAudit -Action 'ClearedPreviousMailboxInfo' -Target $Record -Before @{ previousType = $mbx.previousType } -After @{ previousType = 'None' }
+            }
+            $Record.remediationStep = 'Verify'
+            Save-ExLicUserState $Record
+        }
+        'Verify' {
+            $mbx = Get-ExLicMailboxState -Identity $Record.upn -ObjectId $Record.id
+            if ($mbx.hasMailbox -or ($mbx.previousType -and $mbx.previousType -ne 'None')) { return $false }
+            $Record.remediationStep = ''; $Record.state = 'Remediated'; $Record.blockReadd = $true
+            $Record.remediatedUtc = (Get-ExLicNow).ToString('o'); $Record.exchangeGuid = $mbx.exchangeGuid; $Record.recipientType = $mbx.recipientType
+            $Record.reasons = @((New-ExLicReason BlockedAfterRemediation))
+            Save-ExLicUserState $Record
+            $Status.counters.remediated = [int]$Status.counters.remediated + 1
+            Write-ExLicAudit -Action 'Remediated' -Target $Record -Before $Record.evidence -After @{ recipientType = $mbx.recipientType; exchangeGuid = $mbx.exchangeGuid }
+            return $false
+        }
+        default { Set-ExLicNeedsReview $Record (New-ExLicReason CheckFailed @("unknown step $step")); return $false }
+    }
+    $true
+}
+
+function Invoke-ExLicRemediation {
+    <# Phase 2: start or resume the state machine for duplicates and approved deletions. #>
+    param($Settings, $Status)
+    $records = @(Get-ExLicUserStates | Where-Object { $_.remediationStep -or $_.state -eq 'Duplicate' })
+    foreach ($record in $records) {
+        $approved = [bool]$record.approvedBy
+        if (-not $approved -and ($Settings.mode -ne 'Auto' -or $Status.paused)) { continue }
+        Update-ExLicLock
+        try {
+            if (-not $record.remediationStep) {
+                $record.remediationStep = 'Evidence'; $record.state = 'Remediating'
+                $record.remediationStartedUtc = (Get-ExLicNow).ToString('o'); $record.expedited = $false
+                Save-ExLicUserState $record
+                Write-ExLicAudit -Action 'RemediationStarted' -Target $record -After @{ approvedBy = $record.approvedBy; mode = $Settings.mode }
+            }
+            $elapsed = ((Get-ExLicNow) - ([datetime]$record.remediationStartedUtc).ToUniversalTime()).TotalHours
+            if ($elapsed -gt [double]$Settings.remediationTimeoutHours) {
+                Set-ExLicNeedsReview $record (New-ExLicReason RemediationTimeout @($record.remediationStep))
+                continue
+            }
+            while (Invoke-ExLicRemediationStep -Record $record -Settings $Settings -Status $Status) { Update-ExLicLock }
+        } catch {
+            Write-ExLicAudit -Action 'RemediationError' -Target $record -Result 'Failed' -Details "$($record.remediationStep): $($_.Exception.Message)"
+            Write-Warning "Remediation of $($record.upn) failed at $($record.remediationStep): $($_.Exception.Message)"
+        }
+    }
+}
+
+#endregion
+
+#region Requests from the web app
+
+function Invoke-ExLicRequest {
+    param($Request, $Settings, $Status)
+    $p = $Request.payload
+    $actor = @{ Actor = [string]$Request.requestedBy; ActorType = 'user' }
+    $adminOnly = @('Approve', 'Reject', 'Settings', 'Resume')
+    if ($Request.type -in $adminOnly -and $Request.requestedByRole -ne 'Admin') { throw 'Only an Admin can perform this action.' }
+    if ($Request.requestedByRole -notin 'Admin', 'Operator') { throw 'The requester has no permission for this action.' }
+
+    switch ($Request.type) {
+        'Preflight' {
+            $items = @()
+            $offset = 0
+            foreach ($id in @($p.ids)) {
+                Update-ExLicLock
+                $state = Get-ExLicUserState $id
+                $check = Invoke-ExLicPreflightCheck -Id $id -Settings $Settings -State $state -SeatOffset $offset
+                if ($check.passed) { $offset++ }
+                $items += $check
+                # A failed user is marked Blocked so it shows up with its reason; users already in the rollout keep their state.
+                if (-not $check.passed -and $check.upn -and (-not $state -or $state.state -in 'Queued', 'Blocked', 'Removed')) {
+                    if (-not $state) { $state = New-ExLicUserRecord -User ([pscustomobject]@{ id = $check.id; userPrincipalName = $check.upn; displayName = $check.displayName }) -State 'Blocked' }
+                    $before = $state.state
+                    $state.state = 'Blocked'; $state.reasons = @($check.reasons); $state.exchangeGuid = $check.exchangeGuid; $state.recipientType = $check.recipientType
+                    Add-ExLicPreventedCount -Status $Status -Record $state
+                    Save-ExLicUserState $state
+                    Write-ExLicAudit -Action 'PreflightBlocked' -Target $state -Before @{ state = $before } -After @{ state = 'Blocked' } -Details ($check.reasons.message -join ' ') @actor
+                } elseif ($check.passed -and $state.state -eq 'Blocked') {
+                    $state.state = 'Removed'; $state.reasons = @()
+                    Save-ExLicUserState $state
+                }
+            }
+            Write-ExLicAudit -Action 'PreflightPreview' -Target @{} -Details "$($items.Count) user(s), $(@($items | Where-Object passed).Count) passed" @actor
+            return @{ items = $items }
+        }
+        'Queue' {
+            $queued = 0; $skipped = @()
+            foreach ($id in @($p.ids)) {
+                $record = Get-ExLicUserState $id
+                if ($record -and ($record.blockReadd -or $record.state -notin 'Blocked', 'Removed', 'Queued')) { $skipped += $record.upn; continue }
+                if (-not $record) {
+                    $user = Get-ExLicDirectoryUser -Id $id
+                    if (-not $user) { $skipped += $id; continue }
+                    $record = New-ExLicUserRecord -User $user -State 'Queued'
+                }
+                $before = $record.state
+                $record.state = 'Queued'; $record.source = 'App'; $record.queuedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
+                $record.baselineExchangeGuid = ''; $record.removedByEngine = $false; $record.remediationStartedUtc = ''
+                Save-ExLicUserState $record
+                Write-ExLicAudit -Action 'Queued' -Target $record -Before @{ state = $before } -After @{ state = 'Queued' } @actor
+                $queued++
+            }
+            return @{ queued = $queued; skipped = $skipped }
+        }
+        'Dequeue' {
+            foreach ($id in @($p.ids)) {
+                $record = Get-ExLicUserState $id
+                if (-not $record -or $record.state -notin 'Queued', 'Blocked') { continue }
+                $before = $record.state
+                $record.state = 'Removed'; Save-ExLicUserState $record
+                Write-ExLicAudit -Action 'Dequeued' -Target $record -Before @{ state = $before } -After @{ state = 'Removed' } @actor
+            }
+            return @{ ok = $true }
+        }
+        'ClearBlock' {
+            foreach ($id in @($p.ids)) {
+                $record = Get-ExLicUserState $id
+                if (-not $record -or $record.state -notin 'Remediated', 'Blocked') { continue }
+                $before = @{ state = $record.state; blockReadd = $record.blockReadd }
+                $record.blockReadd = $false; $record.state = 'Removed'; $record.reasons = @(); $record.classification = ''
+                Save-ExLicUserState $record
+                Write-ExLicAudit -Action 'BlockCleared' -Target $record -Before $before -After @{ state = 'Removed'; blockReadd = $false } @actor
+            }
+            return @{ ok = $true }
+        }
+        'Recheck' {
+            Invoke-ExLicMonitor -Settings $Settings -Status $Status -OnlyIds @($p.ids)
+            return @{ ok = $true }
+        }
+        'Approve' {
+            $record = Get-ExLicUserState $p.id
+            if (-not $record -or $record.state -ne 'NeedsReview') { throw 'The user is not waiting for review.' }
+            if ([string]$p.confirmUpn -ne $record.upn) { throw 'The typed user principal name does not match.' }
+            $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
+            $record.approvedBy = [string]$Request.requestedBy
+            $problem = Test-ExLicRemediationSafety -Facts $facts -Record $record -Settings $Settings
+            if ($problem) {
+                $record.approvedBy = ''
+                Write-ExLicAudit -Action 'ApprovalRefused' -Target $record -Result 'Denied' -Details $problem.message @actor
+                throw "Deletion refused: $($problem.message)"
+            }
+            if ($facts.mailbox.hasMailbox) {
+                $record.state = 'Duplicate'
+            } elseif ($record.removedByEngine) {
+                # Finish an interrupted cleanup of a mailbox that is already disconnected.
+                $record.state = 'Remediating'; $record.remediationStep = 'VerifyNoOtherPlan'
+                $record.remediationStartedUtc = (Get-ExLicNow).ToString('o')
+            } else {
+                throw 'There is no cloud mailbox to delete.'
+            }
+            Save-ExLicUserState $record
+            Write-ExLicAudit -Action 'DeletionApproved' -Target $record -Before @{ state = 'NeedsReview' } -After @{ state = 'Duplicate' } -Details "Confirmed by typing $($p.confirmUpn)" @actor
+            return @{ ok = $true }
+        }
+        'Reject' {
+            $record = Get-ExLicUserState $p.id
+            if (-not $record -or $record.state -ne 'NeedsReview') { throw 'The user is not waiting for review.' }
+            $record.state = 'Kept'; $record.approvedBy = ''
+            Save-ExLicUserState $record
+            Write-ExLicAudit -Action 'MailboxKept' -Target $record -Before @{ state = 'NeedsReview' } -After @{ state = 'Kept' } -Details ([string]$p.note) @actor
+            return @{ ok = $true }
+        }
+        'Settings' {
+            $new = [ordered]@{}
+            foreach ($k in $Settings.Keys) { $new[$k] = $Settings[$k] }
+            foreach ($k in 'mode', 'batchSize', 'maxPerDay', 'addSchedule', 'protectedIntervalHours', 'observationHours', 'circuitBreakerThreshold', 'treatOrgRetentionAsHold', 'remediationTimeoutHours', 'theme', 'language') {
+                if ($p.Keys -contains $k) { $new[$k] = $p[$k] }
+            }
+            $invalid = Test-ExLicSettings $new
+            if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }
+            Save-ExLicSettings $new
+            foreach ($k in $new.Keys) { $Settings[$k] = $new[$k] }
+            Write-ExLicAudit -Action 'SettingsChanged' -Target @{} -Before $p.previous -After $p @actor
+            return @{ ok = $true }
+        }
+        'Resume' {
+            $before = @{ paused = $Status.paused; reason = $Status.pauseReason }
+            $Status.paused = $false; $Status.pauseReason = ''
+            Write-ExLicAudit -Action 'CircuitBreakerReset' -Target @{} -Before $before -After @{ paused = $false } @actor
+            return @{ ok = $true }
+        }
+        default { throw "Unknown request type $($Request.type)." }
+    }
+}
+
+function Invoke-ExLicPendingRequests {
+    param($Settings, $Status)
+    $rows = @(Get-ExLicEntities 'requests' "PartitionKey eq 'req' and status eq 'Pending'")
+    foreach ($row in ($rows | Sort-Object { $_.RowKey })) {
+        $request = ConvertFrom-ExLicRow $row
+        Update-ExLicLock
+        try {
+            $result = Invoke-ExLicRequest -Request $request -Settings $Settings -Status $Status
+            $outcome = 'Done'
+        } catch {
+            $result = @{ error = $_.Exception.Message }
+            $outcome = 'Failed'
+            Write-ExLicAudit -Action "Request$($request.type)" -Target @{ id = $request.payload.id } -Result 'Failed' -Details $_.Exception.Message -Actor ([string]$request.requestedBy) -ActorType 'user'
+        }
+        $request.status = $outcome
+        $request.completedUtc = (Get-ExLicNow).ToString('o')
+        $request.result = $result
+        $request.runId = $script:Ctx.RunId
+        $null = Set-ExLicEntity 'requests' (ConvertTo-ExLicRow 'req' $row.RowKey $request @{ status = $outcome })
+    }
+    $rows.Count
+}
+
+#endregion
+
+#region Status
+
+function Update-ExLicStatus {
+    param($Settings, $Status, [string]$Action, [string]$Outcome, [string]$ErrorText)
+    $now = Get-ExLicNow
+    $records = @(Get-ExLicUserStates)
+    $counts = @{}
+    foreach ($r in $records) { $counts[$r.state] = 1 + [int]$counts[$r.state] }
+    $alerts = @()
+    if ($Status.paused) { $alerts += @{ severity = 'error'; code = 'Paused'; args = @($Status.pauseReason) } }
+    if ($counts['NeedsReview']) { $alerts += @{ severity = 'warning'; code = 'NeedsReview'; args = @([string]$counts['NeedsReview']) } }
+    $outside = @($records | Where-Object { $_.source -eq 'Outside' -and $_.state -eq 'Added' }).Count
+    if ($outside) { $alerts += @{ severity = 'warning'; code = 'AddedOutside'; args = @([string]$outside) } }
+    if ($Outcome -ne 'Success') { $alerts += @{ severity = 'error'; code = 'RunFailed'; args = @($ErrorText) } }
+    $interval = [int]$Settings.monitorIntervalMinutes
+    $next = $now.Date.AddHours($now.Hour).AddMinutes([math]::Floor($now.Minute / $interval + 1) * $interval)
+    $Status.counts = $counts
+    $Status.alerts = $alerts
+    $Status.lastRunUtc = $now.ToString('o')
+    $Status.lastRunAction = $Action
+    $Status.lastRunResult = $Outcome
+    $Status.nextRunUtc = $next.ToString('o')
+    Save-ExLicStatus $Status
+    $day = $now.ToString('yyyy-MM-dd')
+    $metrics = @{
+        date = $day
+        added = @($records | Where-Object { $_.addedUtc }).Count
+        protected = [int]$counts['Protected']
+        blocked = [int]$counts['Blocked']
+        needsReview = [int]$counts['NeedsReview']
+        remediated = [int]$Status.counters.remediated
+        prevented = [int]$Status.counters.prevented
+    }
+    $null = Set-ExLicEntity 'metrics' (ConvertTo-ExLicRow 'metrics' $day $metrics)
+}
+
+#endregion
+
+function Invoke-ExLicRun {
+    <# One engine run. Every action first handles pending web requests. #>
+    param([ValidateSet('Scheduled', 'ProcessRequests', 'Preflight', 'AddBatch', 'Monitor', 'Remediate')][string]$Action = 'Scheduled')
+    if (-not (Enter-ExLicLock)) { Write-Warning 'Another run holds the lock; nothing was done.'; return }
+    $settings = $null; $status = $null
+    try {
+        $settings = Get-ExLicSettings
+        $status = Get-ExLicStatus
+        $handled = Invoke-ExLicPendingRequests -Settings $settings -Status $status
+        Write-Output "Processed $handled request(s)."
+        switch ($Action) {
+            'Scheduled' {
+                Invoke-ExLicMonitor -Settings $settings -Status $status
+                Invoke-ExLicRemediation -Settings $settings -Status $status
+                Invoke-ExLicAddBatch -Settings $settings -Status $status
+            }
+            'Monitor' { Invoke-ExLicMonitor -Settings $settings -Status $status; Invoke-ExLicRemediation -Settings $settings -Status $status }
+            'Remediate' { Invoke-ExLicRemediation -Settings $settings -Status $status }
+            'AddBatch' { Invoke-ExLicAddBatch -Settings $settings -Status $status -Force }
+            'ProcessRequests' { Invoke-ExLicRemediation -Settings $settings -Status $status }
+            'Preflight' {
+                $ids = @(Get-ExLicUserStates | Where-Object { $_.state -eq 'Queued' } | ForEach-Object { $_.id })
+                foreach ($id in $ids) {
+                    $record = Get-ExLicUserState $id
+                    $check = Invoke-ExLicPreflightCheck -Id $id -Settings $settings -State $record
+                    if (-not $check.passed) {
+                        $record.state = 'Blocked'; $record.reasons = @($check.reasons)
+                        Add-ExLicPreventedCount -Status $status -Record $record
+                        Save-ExLicUserState $record
+                        Write-ExLicAudit -Action 'PreflightBlocked' -Target $record -After @{ state = 'Blocked' } -Details ($check.reasons.message -join ' ')
+                    }
+                }
+            }
+        }
+        # Requests that arrived while this run was busy.
+        $null = Invoke-ExLicPendingRequests -Settings $settings -Status $status
+        Update-ExLicStatus -Settings $settings -Status $status -Action $Action -Outcome 'Success'
+    } catch {
+        if ($settings -and $status) { Update-ExLicStatus -Settings $settings -Status $status -Action $Action -Outcome 'Failed' -ErrorText $_.Exception.Message }
+        throw
+    } finally {
+        Exit-ExLicLock
+    }
+}
+
+function Initialize-ExLicSettings {
+    <# Seeds settings on first deployment. A redeploy keeps what Admins changed, except deployment-owned keys. #>
+    param([string]$Json, [switch]$Reset)
+    $provided = if ($Json) { $Json | ConvertFrom-Json -AsHashtable } else { @{} }
+    $existing = ConvertFrom-ExLicRow (Get-ExLicEntity 'config' 'config' 'settings')
+    $settings = Get-ExLicSettings
+    $owned = @('groupId', 'groupName', 'skuId', 'skuPartNumber', 'monitorIntervalMinutes')
+    foreach ($k in $provided.Keys) {
+        if (-not $existing -or $Reset -or $owned -contains $k) { $settings[$k] = $provided[$k] }
+    }
+    # Earlier versions could store a Windows time zone ID, which the web app rejects.
+    if ("$($settings.addSchedule.timeZone)" -match '\s' -and $provided.addSchedule.timeZone) {
+        $settings.addSchedule.timeZone = $provided.addSchedule.timeZone
+    }
+    $invalid = Test-ExLicSettings $settings
+    if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }
+    Save-ExLicSettings $settings
+    Save-ExLicStatus (Get-ExLicStatus)
+    Write-ExLicAudit -Action $(if ($existing) { 'DeploymentUpdated' } else { 'DeploymentInitialized' }) -Target @{} -Before $existing -After $settings -Actor 'deployment' -ActorType 'system'
+    Write-Output "Settings saved (mode=$($settings.mode), group=$($settings.groupId))."
+}
+
+function Test-ExLicHealth {
+    $results = [ordered]@{}
+    $checks = [ordered]@{
+        storage  = { $null = Get-ExLicStatus; Save-ExLicStatus (Get-ExLicStatus); 'ok' }
+        graph    = {
+            $s = Get-ExLicSettings
+            $g = Invoke-ExLicGraph -Path "groups/$($s.groupId)?`$select=id,displayName,assignedLicenses"
+            if (-not @($g.assignedLicenses | Where-Object { $_.skuId -eq $s.skuId }).Count) { throw 'The managed group does not have the selected license assigned.' }
+            $null = Get-ExLicSkus
+            $null = @(Get-ExLicGroupMembers $s.groupId)
+            'ok'
+        }
+        exchange = {
+            $null = Get-ExLicOrgConfig
+            $null = Invoke-ExLicExo { Get-Recipient -Identity 'exlic-health-probe' -ErrorAction Stop }
+            $null = @(Get-MigrationUser -ResultSize 1 -ErrorAction Stop)
+            'ok'
+        }
+    }
+    foreach ($name in $checks.Keys) {
+        try { $results[$name] = & $checks[$name] } catch { $results[$name] = "failed: $($_.Exception.Message)" }
+    }
+    $results
+}
+
+function Initialize-ExLicContext {
+    param([string]$StorageAccount, [string]$Organization, [string]$ManagedGroupId, [string]$RunId)
+    $script:Ctx.StorageAccount = $StorageAccount
+    $script:Ctx.Organization = $Organization
+    $script:Ctx.ManagedGroupId = $ManagedGroupId
+    if ($RunId) { $script:Ctx.RunId = $RunId }
+    $script:Ctx.Skus = $null; $script:Ctx.OrgConfig = $null; $script:Ctx.MigrationUsers = $null
+}

@@ -1,0 +1,71 @@
+# Architecture
+
+```mermaid
+flowchart LR
+    Admin((Users)) -->|Entra sign-in, app roles| Web[App Service: React + API]
+    Web -->|reads state, writes requests| T[(Storage tables)]
+    Web -->|starts jobs| AA[Automation: Invoke-ExLicEngine]
+    Sched[Hourly schedules] --> AA
+    AA -->|state, audit| T
+    AA -->|group members, users, SKUs| Graph[Microsoft Graph]
+    AA -->|recipients, mailbox facts, cleanup| EXO[Exchange Online]
+    AA --> LA[Log Analytics]
+    Web --> AI[Application Insights]
+    subgraph Perimeter[Network security perimeter]
+      T
+    end
+```
+
+## Components
+
+| Component | Purpose |
+|-----------|---------|
+| `Invoke-ExLicEngine` runbook (PowerShell 7.4) | All state changes: preflight, additions, monitoring, remediation, web requests. |
+| `Initialize-ExLicDeployment` runbook | Deployment only: seeds settings and runs health checks. The web identity has no rights on it. |
+| Web app | Reads tables, writes request rows, starts the engine. Never calls Exchange or changes groups. |
+| Storage tables | `config`, `users`, `requests`, `audit`, `metrics`, `locks`. Entra authentication only, shared keys disabled. |
+| Network security perimeter | Lets only identities from this subscription reach storage, while public network access stays closed. |
+
+## Engine run
+
+1. Take a lease in `locks` (15 minutes, renewed during work), so jobs never overlap.
+2. Process pending web requests (the engine re-checks the requester's role).
+3. **Detect**: list members, record outside additions and removals, classify due members. No deletions here.
+4. Trip the **circuit breaker** if more new duplicates than the threshold appear.
+5. **Remediate** (`Auto` mode or Admin-approved): a resumable state machine.
+6. **Add** the next batch when the schedule is due.
+7. Update status, alerts and daily metrics.
+
+## User states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued
+    Queued --> Blocked: preflight failed
+    Queued --> Added: preflight passed
+    Added --> Protected: observation window passed
+    Added --> Migrated: GUID = baseline or migration
+    Added --> Duplicate: new GUID, empty, no hold
+    Added --> NeedsReview: uncertain
+    Duplicate --> Remediating
+    NeedsReview --> Duplicate: Admin approves
+    NeedsReview --> Kept: Admin keeps mailbox
+    Remediating --> Remediated
+    Remediating --> NeedsReview: hold, other plan, timeout
+    Remediated --> Removed: Operator clears block
+```
+
+## Remediation steps
+
+`Evidence` → `RemoveFromGroup` → `VerifyNoOtherPlan` → `Delicensing` → `WaitForMailUser` → `ClearPreviousInfo` → `Verify`.
+Each step is idempotent and saved before the next one. Safety checks (migration, baseline, hold, content) are repeated before destructive steps. Approval never overrides a hold or migration.
+
+## Duplicate classification
+
+| Condition | Result |
+|-----------|--------|
+| GUID equals baseline, or a migration user / move request exists | Migrated, never deleted |
+| New GUID, no migration, no hold, no visible items | Duplicate |
+| No baseline, added outside, hold, content, or a check failed | NeedsReview |
+
+"Content" means visible items in any non-system folder, including deleted items. New mailboxes contain hidden system items, which are ignored.

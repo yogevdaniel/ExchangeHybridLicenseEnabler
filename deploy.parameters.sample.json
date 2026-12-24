@@ -1,0 +1,20 @@
+{
+  "subscriptionId": "00000000-0000-0000-0000-000000000000",
+  "location": "westeurope",
+  "resourceGroup": "rg-exlic",
+  "namePrefix": "exlic",
+  "managedGroupName": "ExLic-exlic-Exchange",
+  "skuPartNumber": "SPE_E5",
+  "servicePlans": ["EXCHANGE_S_ENTERPRISE"],
+  "scheduleDays": [0, 1, 2, 3, 4],
+  "scheduleTime": "09:00",
+  "timeZone": "Asia/Jerusalem",
+  "batchSize": 10,
+  "maxPerDay": 50,
+  "monitorIntervalMinutes": 30,
+  "mode": "Auto",
+  "observationHours": 72,
+  "circuitBreakerThreshold": 3,
+  "appServiceSku": "B1",
+  "webAdminUpn": "admin@contoso.com"
+}

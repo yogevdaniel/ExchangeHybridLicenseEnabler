@@ -1,0 +1,46 @@
+# Operations and troubleshooting
+
+## Daily use
+
+1. **Rollout**: choose users (search, CSV with a `upn` column, or a source group), run preflight, queue the passing users.
+2. The engine adds them by schedule, up to the batch size and daily maximum.
+3. Watch the **Dashboard** and clear the **Review queue**.
+4. Start in `ApprovalRequired` or `ReportOnly` mode if you want to observe before automatic deletion.
+
+## Alerts
+
+| Alert | Action |
+|-------|--------|
+| Additions paused (circuit breaker) | Find the common cause (usually `ExchangeGuid` sync), then **Resume** (Admin). |
+| Users waiting for review | Open the review queue. Check evidence before approving: deletion is irreversible. |
+| Added outside the app | Add users through the app; outside users are never deleted automatically. |
+| Run failed | Open the Automation job output, or query `AzureDiagnostics` in Log Analytics. |
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---------|---------------|
+| Preflight: `NoExchangeGuid` / `NotMailUser` | `msExchMailboxGuid` is not synced. Enable Exchange hybrid in Entra Connect, or set the GUID on-premises with `Set-RemoteMailbox -ExchangeGuid`. |
+| Deployment: no quota in the region | The script checks App Service capacity before creating anything and asks for another region (unattended runs stop; change `location`). Automation account quota errors stop the run: rerun and choose another region. |
+| Deployment health check fails on Exchange | Role group changes can take up to an hour. Rerun the script. |
+| Deployment warns it fell back to **Exchange Recipient Administrator** | Creating the least-privilege role group failed; the warning gives the reason. Rerun once fixed: when the role group succeeds, the broader role is removed. |
+| `Access to the path ...\WindowsApps\...\Scripts is denied` (before 1.0.2) | PowerShell from the Microsoft Store run as administrator, with an old PowerShellGet in the user's modules. Fixed in 1.0.2; rerun. |
+| Web **Settings** cannot be saved: invalid time zone (before 1.0.2) | A Windows time zone ID was stored. Rerun the deployment with 1.0.2; it is converted to an IANA name such as `Asia/Jerusalem`. |
+| Runbook 403 on storage | RBAC propagation (retried automatically). Check the perimeter association if it persists. |
+| Exchange module errors in the runbook | The module is pinned to 3.9.2 because 3.10+ needs PowerShell 7.6. |
+| "Another run holds the lock" | A job is running or was killed; its lease expires after 15 minutes. |
+| User stuck in `Remediating` | License removal can take hours; runs resume automatically. After `remediationTimeoutHours` it goes to review. |
+
+## Upgrade
+
+Extract the new release and rerun `Deploy-ExLicEnabler.ps1` with the same prefix and resource group. Previous answers are offered as defaults; settings changed in the web app are kept unless you add `-ResetSettings`.
+
+## Logs and data
+
+- Deployment log: `exlic-deploy-*.log` (no tokens).
+- Manifest: Automation variable `ExLicManifest` and `exlic-manifest-<prefix>.json`.
+- Audit: `audit` table (read-only in the app), retained until the deployment is removed. Export CSV from Reports before removal.
+
+## Cost
+
+Approximately a B1 App Service plan plus small Automation, storage and log usage. Longer engine intervals reduce job minutes.

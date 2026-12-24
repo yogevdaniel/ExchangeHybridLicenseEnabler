@@ -1,0 +1,374 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.5.0' }
+
+BeforeAll {
+    $script:ModulePath = Join-Path $PSScriptRoot '..\runbooks\ExLic.Engine.psm1'
+    Import-Module $script:ModulePath -Force -DisableNameChecking
+    $script:SkuE5 = '11111111-1111-1111-1111-111111111111'
+    $script:SkuK = '22222222-2222-2222-2222-222222222222'
+    $script:Group = 'aaaaaaaa-0000-0000-0000-000000000001'
+
+    function New-FakeUser {
+        param([string]$Id, [string]$Guid = ([guid]::NewGuid().ToString()), [hashtable]$Mailbox, [object[]]$Licenses = @())
+        $global:F.Users[$Id] = @{
+            user     = [pscustomobject]@{ id = $Id; userPrincipalName = "$Id@contoso.test"; displayName = $Id; onPremisesSyncEnabled = $true; usageLocation = 'IL'; licenseAssignmentStates = $Licenses }
+            mbx      = @{ recipientType = 'MailUser'; hasMailbox = $false; exchangeGuid = $Guid; previousType = 'None'; softDeleted = $false; softDeletedHolds = @(); litigationHold = $false; inPlaceHolds = @(); complianceTagHold = $false; delayHold = $false }
+            content  = @{ hasUserContent = $false; userItems = 0; totalItems = 3; totalSize = '10 KB'; folders = @() }
+            migration = $null
+        }
+        if ($Mailbox) { foreach ($k in $Mailbox.Keys) { $global:F.Users[$Id].mbx[$k] = $Mailbox[$k] } }
+        $global:F.Users[$Id]
+    }
+
+    function Set-FakeDuplicate {
+        param([string]$Id)
+        $m = $global:F.Users[$Id].mbx
+        $m.hasMailbox = $true; $m.recipientType = 'UserMailbox'; $m.exchangeGuid = [guid]::NewGuid().ToString()
+    }
+
+    function Add-FakeRequest {
+        param([string]$Type, [hashtable]$Payload, [string]$Role = 'Admin', [string]$By = 'admin@contoso.test')
+        $key = '{0:D20}' -f ($global:F.Seq++)
+        $request = @{ type = $Type; payload = $Payload; requestedBy = $By; requestedByRole = $Role; status = 'Pending' }
+        $row = InModuleScope ExLic.Engine -Parameters @{ k = $key; r = $request } { param($k, $r) ConvertTo-ExLicRow 'req' $k $r @{ status = 'Pending' } }
+        $global:F.Tables["requests|req|$key"] = $row
+        "requests|req|$key"
+    }
+
+    function Get-FakeResult { param($Key) InModuleScope ExLic.Engine -Parameters @{ r = $global:F.Tables[$Key] } { param($r) ConvertFrom-ExLicRow $r } }
+    function Get-FakeState { param($Id) InModuleScope ExLic.Engine -Parameters @{ i = $Id } { param($i) Get-ExLicUserState $i } }
+    function Invoke-Run { param($Action = 'Scheduled') InModuleScope ExLic.Engine -Parameters @{ a = $Action } { param($a) Initialize-ExLicContext -StorageAccount 'fake' -ManagedGroupId $global:F.Group; Invoke-ExLicRun -Action $a } | Out-Null }
+    function Set-FakeSettings {
+        param([hashtable]$Overrides = @{})
+        InModuleScope ExLic.Engine -Parameters @{ o = $Overrides } {
+            param($o)
+            $s = Get-ExLicDefaultSettings
+            $s.groupId = $global:F.Group; $s.skuId = $global:F.SkuE5; $s.skuPartNumber = 'E5'
+            foreach ($k in $o.Keys) { $s[$k] = $o[$k] }
+            Save-ExLicSettings $s
+        }
+    }
+}
+
+Describe 'Engine scenarios' {
+    BeforeEach {
+        $global:F = @{
+            Users = @{}; Members = [System.Collections.Generic.HashSet[string]]::new(); Tables = @{}; Seq = 1
+            Now = [datetime]::new(2026, 12, 27, 8, 0, 0, [DateTimeKind]::Utc); Cleared = [System.Collections.Generic.List[string]]::new()
+            Removed = [System.Collections.Generic.List[string]]::new(); Added = [System.Collections.Generic.List[string]]::new()
+            Group = $script:Group; SkuE5 = $script:SkuE5; SkuK = $script:SkuK; OrgHolds = @(); Delayed = $false; FailClear = $false
+        }
+
+        Mock -ModuleName ExLic.Engine Get-ExLicNow { $global:F.Now }
+        Mock -ModuleName ExLic.Engine Get-ExLicEntity {
+            $row = $global:F.Tables["$Table|$PartitionKey|$RowKey"]
+            if ($row) { $copy = $row.Clone(); $copy.etag = 'e'; $copy }
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicEntities {
+            $rows = @($global:F.Tables.GetEnumerator() | Where-Object { $_.Key.StartsWith("$Table|") } | ForEach-Object { $_.Value.Clone() })
+            if ($Filter -match "status eq '(\w+)'") { $s = $Matches[1]; $rows = @($rows | Where-Object { $_.status -eq $s }) }
+            $rows
+        }
+        Mock -ModuleName ExLic.Engine Set-ExLicEntity {
+            $key = "$Table|$($Entity.PartitionKey)|$($Entity.RowKey)"
+            if ($InsertOnly -and $global:F.Tables.ContainsKey($key)) { throw 'exists' }
+            $global:F.Tables[$key] = $Entity.Clone(); 'e'
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicSkus {
+            $plans = { param($name, $id) [pscustomobject]@{ servicePlanName = $name; servicePlanId = $id } }
+            @(
+                [pscustomobject]@{ skuId = $global:F.SkuE5; skuPartNumber = 'E5'; consumedUnits = 0; prepaidUnits = @{ enabled = 25; warning = 0 }; servicePlans = @((& $plans 'EXCHANGE_S_ENTERPRISE' 'p1'), (& $plans 'EXCHANGE_ANALYTICS' 'p2')) }
+                [pscustomobject]@{ skuId = $global:F.SkuK; skuPartNumber = 'KIOSK'; consumedUnits = 0; prepaidUnits = @{ enabled = 5; warning = 0 }; servicePlans = @(& $plans 'EXCHANGE_S_DESKLESS' 'p3') }
+            )
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicDirectoryUser {
+            $u = $global:F.Users[$Id]; if (-not $u) { return $null }
+            $copy = $u.user.PSObject.Copy()
+            if ($global:F.Members.Contains($Id)) {
+                $copy.licenseAssignmentStates = @($copy.licenseAssignmentStates) + [pscustomobject]@{ skuId = $global:F.SkuE5; assignedByGroup = $global:F.Group; disabledPlans = @(); state = 'Active' }
+            }
+            $copy
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicGroupMembers { foreach ($id in @($global:F.Members)) { $global:F.Users[$id].user } }
+        Mock -ModuleName ExLic.Engine Add-ExLicGroupMember { $null = $global:F.Members.Add($UserId); $global:F.Added.Add($UserId) }
+        Mock -ModuleName ExLic.Engine Remove-ExLicGroupMember {
+            if ($global:F.Members.Remove($UserId)) {
+                $global:F.Removed.Add($UserId)
+                $m = $global:F.Users[$UserId].mbx
+                if ($m.hasMailbox) { $m.hasMailbox = $false; $m.recipientType = 'MailUser'; $m.previousType = 'UserMailbox'; $m.softDeleted = $true }
+            }
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicMailboxState {
+            $id = $Identity.Split('@')[0]
+            [pscustomobject]$global:F.Users[$id].mbx.Clone()
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicMailboxContent { [pscustomobject]$global:F.Users[$Identity.Split('@')[0]].content }
+        Mock -ModuleName ExLic.Engine Get-ExLicMigration { $global:F.Users[$Upn.Split('@')[0]].migration }
+        Mock -ModuleName ExLic.Engine Get-ExLicOrgConfig { [pscustomobject]@{ holds = $global:F.OrgHolds; delayedDelicensing = $global:F.Delayed } }
+        Mock -ModuleName ExLic.Engine Clear-ExLicPreviousMailbox {
+            if ($global:F.FailClear) { throw 'simulated interruption' }
+            $global:F.Cleared.Add($Identity)
+            $m = $global:F.Users[$Identity.Split('@')[0]].mbx; $m.previousType = 'None'; $m.softDeleted = $false
+        }
+        Set-FakeSettings
+    }
+
+    It '1. adds a healthy hybrid user and marks it Protected after the observation window' {
+        $null = New-FakeUser -Id 'healthy'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('healthy') } -Role Operator | Out-Null
+        Invoke-Run AddBatch
+        $global:F.Added | Should -Contain 'healthy'
+        (Get-FakeState 'healthy').baselineExchangeGuid | Should -Be $global:F.Users.healthy.mbx.exchangeGuid
+        $global:F.Now = $global:F.Now.AddHours(73)
+        Invoke-Run Monitor
+        (Get-FakeState 'healthy').state | Should -Be 'Protected'
+    }
+
+    It '2. blocks a user with an empty ExchangeGuid and does not add it' {
+        $null = New-FakeUser -Id 'nogu' -Guid ([guid]::Empty.ToString())
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('nogu') } | Out-Null
+        Invoke-Run AddBatch
+        $global:F.Added | Should -BeNullOrEmpty
+        $s = Get-FakeState 'nogu'
+        $s.state | Should -Be 'Blocked'
+        $s.reasons.code | Should -Contain 'NoExchangeGuid'
+    }
+
+    It 'marks a user that fails a preview preflight as Blocked and counts the prevented duplicate' {
+        $null = New-FakeUser -Id 'nogu' -Guid ([guid]::Empty.ToString())
+        Add-FakeRequest -Type Preflight -Payload @{ ids = @('nogu') } -Role Operator | Out-Null
+        Invoke-Run ProcessRequests
+        (Get-FakeState 'nogu').state | Should -Be 'Blocked'
+        (InModuleScope ExLic.Engine { Get-ExLicStatus }).counters.prevented | Should -Be 1
+    }
+
+    It '3. blocks a user with a previous cloud mailbox' {
+        $null = New-FakeUser -Id 'prev' -Mailbox @{ previousType = 'UserMailbox'; softDeleted = $true }
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('prev') } | Out-Null
+        Invoke-Run AddBatch
+        $s = Get-FakeState 'prev'
+        $s.state | Should -Be 'Blocked'
+        $s.reasons.code | Should -Contain 'PreviousMailbox'
+        $s.reasons.code | Should -Contain 'SoftDeletedMailbox'
+    }
+
+    Context 'members with a cloud mailbox' {
+        BeforeEach {
+            foreach ($id in 'dup', 'mail', 'hold', 'mig') { $null = New-FakeUser -Id $id }
+            Add-FakeRequest -Type Queue -Payload @{ ids = @('dup', 'mail', 'hold', 'mig') } | Out-Null
+            Invoke-Run AddBatch
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+        }
+
+        It '4. remediates an empty duplicate, clears previous info and blocks re-adding' {
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $s = Get-FakeState 'dup'
+            $s.state | Should -Be 'Remediated'
+            $s.blockReadd | Should -BeTrue
+            $global:F.Removed | Should -Be @('dup')
+            $global:F.Cleared | Should -Be @('dup@contoso.test')
+            $actions = @($global:F.Tables.Keys | Where-Object { $_ -like 'audit|*' } | ForEach-Object { $global:F.Tables[$_] } | Where-Object { $_.targetUpn -eq 'dup@contoso.test' }).action
+            foreach ($a in 'ClassifiedDuplicate', 'EvidenceRecorded', 'RemovedFromGroup', 'ClearedPreviousMailboxInfo', 'Remediated') { $actions | Should -Contain $a }
+        }
+
+        It '5. never deletes a duplicate that contains mail' {
+            Set-FakeDuplicate 'mail'
+            $global:F.Users.mail.content = @{ hasUserContent = $true; userItems = 4; totalItems = 9; totalSize = '1 MB'; folders = @('/Inbox=4') }
+            Invoke-Run
+            (Get-FakeState 'mail').state | Should -Be 'NeedsReview'
+            $global:F.Removed | Should -BeNullOrEmpty
+        }
+
+        It '6. sends a mailbox on hold to review and refuses approval' {
+            Set-FakeDuplicate 'hold'
+            $global:F.Users.hold.mbx.litigationHold = $true
+            Invoke-Run
+            (Get-FakeState 'hold').state | Should -Be 'NeedsReview'
+            $req = Add-FakeRequest -Type Approve -Payload @{ id = 'hold'; confirmUpn = 'hold@contoso.test' }
+            Invoke-Run
+            (Get-FakeResult $req).status | Should -Be 'Failed'
+            $global:F.Removed | Should -BeNullOrEmpty
+            $global:F.Cleared | Should -BeNullOrEmpty
+        }
+
+        It '7. never deletes a migrated mailbox (<case>)' -ForEach @(
+            @{ case = 'same GUID'; guidSame = $true; migration = $null }
+            @{ case = 'migration user'; guidSame = $false; migration = 'MigrationUser:Synced' }
+        ) {
+            $baseline = (Get-FakeState 'mig').baselineExchangeGuid
+            Set-FakeDuplicate 'mig'
+            if ($guidSame) { $global:F.Users.mig.mbx.exchangeGuid = $baseline }
+            $global:F.Users.mig.migration = $migration
+            $global:F.Users.mig.content = @{ hasUserContent = $true; userItems = 100; totalItems = 120; totalSize = '1 GB'; folders = @() }
+            Invoke-Run
+            (Get-FakeState 'mig').state | Should -Be 'Migrated'
+            $global:F.Removed | Should -Not -Contain 'mig'
+        }
+
+        It '8. stops when an Exchange plan also comes from elsewhere and leaves it untouched' {
+            $global:F.Users.dup.user.licenseAssignmentStates = @([pscustomobject]@{ skuId = $global:F.SkuK; assignedByGroup = $null; disabledPlans = @(); state = 'Active' })
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $s = Get-FakeState 'dup'
+            $s.state | Should -Be 'NeedsReview'
+            $s.reasons.code | Should -Contain 'OtherExchangeSource'
+            $global:F.Users.dup.user.licenseAssignmentStates.Count | Should -Be 1
+            $global:F.Cleared | Should -BeNullOrEmpty
+        }
+
+        It '10. resumes an interrupted remediation without repeating completed steps' {
+            Set-FakeDuplicate 'dup'
+            $global:F.FailClear = $true
+            Invoke-Run
+            (Get-FakeState 'dup').remediationStep | Should -Be 'ClearPreviousInfo'
+            $global:F.FailClear = $false
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'Remediated'
+            $global:F.Removed | Should -Be @('dup')
+            $global:F.Cleared.Count | Should -Be 1
+        }
+
+        It 'approves a reviewed deletion only when the typed UPN matches' {
+            Set-FakeDuplicate 'mail'
+            $global:F.Users.mail.content.hasUserContent = $true
+            Invoke-Run
+            $bad = Add-FakeRequest -Type Approve -Payload @{ id = 'mail'; confirmUpn = 'other@contoso.test' }
+            Invoke-Run
+            (Get-FakeResult $bad).status | Should -Be 'Failed'
+            $global:F.Removed | Should -BeNullOrEmpty
+            Add-FakeRequest -Type Approve -Payload @{ id = 'mail'; confirmUpn = 'mail@contoso.test' } | Out-Null
+            Invoke-Run
+            (Get-FakeState 'mail').state | Should -Be 'Remediated'
+        }
+
+        It 'takes no action in <mode> mode' -ForEach @(@{ mode = 'ReportOnly'; state = 'Duplicate' }, @{ mode = 'ApprovalRequired'; state = 'NeedsReview' }) {
+            Set-FakeSettings @{ mode = $mode }
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be $state
+            $global:F.Removed | Should -BeNullOrEmpty
+        }
+
+        It 'treats a failed safety check as uncertain' {
+            Set-FakeDuplicate 'dup'
+            Mock -ModuleName ExLic.Engine Get-ExLicMigration { throw 'throttled' }
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'NeedsReview'
+            $global:F.Removed | Should -BeNullOrEmpty
+        }
+    }
+
+    It '9. detects a user added outside the app and never deletes automatically' {
+        $null = New-FakeUser -Id 'outside'
+        $null = $global:F.Members.Add('outside')
+        Invoke-Run
+        (Get-FakeState 'outside').source | Should -Be 'Outside'
+        Set-FakeDuplicate 'outside'
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Invoke-Run
+        (Get-FakeState 'outside').state | Should -Be 'NeedsReview'
+        $global:F.Removed | Should -BeNullOrEmpty
+    }
+
+    It '11. trips the circuit breaker and pauses additions and deletions' {
+        $ids = 'a', 'b', 'c', 'd', 'e'
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = $ids } | Out-Null
+        Invoke-Run AddBatch
+        foreach ($id in $ids) { Set-FakeDuplicate $id }
+        $null = New-FakeUser -Id 'late'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('late') } | Out-Null
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Invoke-Run
+        Invoke-Run AddBatch
+        $global:F.Removed | Should -BeNullOrEmpty
+        $global:F.Added | Should -Not -Contain 'late'
+        (InModuleScope ExLic.Engine { Get-ExLicStatus }).paused | Should -BeTrue
+        Add-FakeRequest -Type Resume -Payload @{} | Out-Null
+        Invoke-Run
+        $global:F.Removed.Count | Should -Be 5
+    }
+
+    It '12. rejects Admin requests from non-Admins inside the engine as well' {
+        $null = New-FakeUser -Id 'x'
+        $req = Add-FakeRequest -Type Settings -Payload @{ mode = 'ReportOnly' } -Role Operator
+        Invoke-Run
+        (Get-FakeResult $req).status | Should -Be 'Failed'
+        (InModuleScope ExLic.Engine { Get-ExLicSettings }).mode | Should -Be 'Auto'
+    }
+
+    It 'replaces a stored Windows time zone ID on upgrade and keeps other settings' {
+        Set-FakeSettings @{ batchSize = 7; addSchedule = @{ enabled = $true; days = @(0); time = '09:00'; timeZone = 'Israel Standard Time' } }
+        InModuleScope ExLic.Engine { Initialize-ExLicSettings -Json '{"batchSize":10,"addSchedule":{"enabled":true,"days":[0],"time":"09:00","timeZone":"Asia/Jerusalem"}}' } | Out-Null
+        $s = InModuleScope ExLic.Engine { Get-ExLicSettings }
+        $s.addSchedule.timeZone | Should -Be 'Asia/Jerusalem'
+        $s.batchSize | Should -Be 7
+    }
+
+    It 'respects batch size and the daily maximum' {
+        Set-FakeSettings @{ batchSize = 2; maxPerDay = 3 }
+        $ids = 'a', 'b', 'c', 'd', 'e'
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = $ids } | Out-Null
+        Invoke-Run AddBatch
+        $global:F.Added.Count | Should -Be 2
+        Invoke-Run AddBatch
+        $global:F.Added.Count | Should -Be 3
+        Invoke-Run AddBatch
+        $global:F.Added.Count | Should -Be 3
+    }
+}
+
+Describe 'Decision functions' {
+    It 'treats Exchange "<message>" as not found, but propagates other failures' -ForEach @(
+        @{ message = "The operation couldn't be performed because object 'x' couldn't be found on 'y'." }
+        @{ message = '||No such request exists in the specified index.' }
+    ) {
+        InModuleScope ExLic.Engine -Parameters @{ m = $message } {
+            param($m)
+            Invoke-ExLicExo { throw $m } | Should -BeNullOrEmpty
+            { Invoke-ExLicExo { throw 'The request was throttled.' } } | Should -Throw
+        }
+    }
+
+    It 'ignores disabled and non-mailbox service plans' {
+        InModuleScope ExLic.Engine {
+            $skus = @([pscustomobject]@{ skuId = 's'; skuPartNumber = 'S'; servicePlans = @(
+                        [pscustomobject]@{ servicePlanName = 'EXCHANGE_S_ENTERPRISE'; servicePlanId = 'e' },
+                        [pscustomobject]@{ servicePlanName = 'EXCHANGE_S_FOUNDATION'; servicePlanId = 'f' }) })
+            $user = [pscustomobject]@{ licenseAssignmentStates = @([pscustomobject]@{ skuId = 's'; assignedByGroup = $null; disabledPlans = @('e'); state = 'Active' }) }
+            @(Get-ExLicExchangeSources -User $user -Skus $skus).Count | Should -Be 0
+        }
+    }
+
+    It 'treats only default system folders as empty' {
+        InModuleScope ExLic.Engine {
+            $folder = { param($p, $t, $n) [pscustomobject]@{ FolderPath = $p; FolderType = $t; ItemsInFolder = $n; FolderSize = '1 KB (1,024 bytes)' } }
+            (Get-ExLicContentSummary @((& $folder '/Audits' 'Audits' 3), (& $folder '/Inbox' 'Inbox' 0))).hasUserContent | Should -BeFalse
+            (Get-ExLicContentSummary @(& $folder '/Calendar' 'Calendar' 1)).hasUserContent | Should -BeTrue
+            (Get-ExLicContentSummary @(& $folder '/Recoverable Items/Deletions' 'RecoverableItemsDeletions' 1)).hasUserContent | Should -BeTrue
+            (Get-ExLicContentSummary @(& $folder '/Projects' 'User Created' 2)).userItems | Should -Be 2
+        }
+    }
+
+    It 'treats org-wide retention as a hold unless the mailbox is excluded' {
+        InModuleScope ExLic.Engine {
+            $m = [pscustomobject]@{ inPlaceHolds = @() }
+            @(Get-ExLicHolds -Mailbox $m -OrgHolds @('mbxabc:1')) | Should -Be @('OrgRetention:mbxabc')
+            $excluded = [pscustomobject]@{ inPlaceHolds = @('-mbxabc') }
+            @(Get-ExLicHolds -Mailbox $excluded -OrgHolds @('mbxabc:1')).Count | Should -Be 0
+        }
+    }
+
+    It 'is due once per scheduled day after the start time' {
+        InModuleScope ExLic.Engine {
+            $s = Get-ExLicDefaultSettings
+            $sunday = [datetime]::new(2026, 12, 27, 7, 30, 0, [DateTimeKind]::Utc)
+            Test-ExLicBatchDue -Settings $s -NowUtc $sunday | Should -BeTrue
+            Test-ExLicBatchDue -Settings $s -NowUtc $sunday -LastBatchDate '2026-12-27' | Should -BeFalse
+            Test-ExLicBatchDue -Settings $s -NowUtc $sunday.AddHours(-1) | Should -BeFalse
+            Test-ExLicBatchDue -Settings $s -NowUtc ([datetime]::new(2026, 12, 25, 12, 0, 0, [DateTimeKind]::Utc)) | Should -BeFalse
+        }
+    }
+}
