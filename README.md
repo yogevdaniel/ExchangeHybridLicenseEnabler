@@ -144,3 +144,7 @@ az bicep build --file infra/main.bicep --outfile infra/main.json
 ```
 
 `cd webapp; npm run dev` starts the UI with fake data (`?role=Reader|Operator|Admin`).
+
+## License
+
+[MIT](LICENSE). Read the [disclaimer](#disclaimer) before use.
