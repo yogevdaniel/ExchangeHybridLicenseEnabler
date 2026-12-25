@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "11557884419773544437"
+      "templateHash": "18206915054295279137"
     }
   },
   "parameters": {
@@ -504,7 +504,7 @@
         "runbookType": "PowerShell",
         "runtimeEnvironment": "ExLic-PS74",
         "logProgress": false,
-        "logVerbose": false,
+        "logVerbose": true,
         "description": "ExchangeHybridLicenseEnabler engine."
       },
       "dependsOn": [
@@ -522,7 +522,7 @@
         "runbookType": "PowerShell",
         "runtimeEnvironment": "ExLic-PS74",
         "logProgress": false,
-        "logVerbose": false,
+        "logVerbose": true,
         "description": "Deployment-only: seeds settings and runs health checks."
       },
       "dependsOn": [

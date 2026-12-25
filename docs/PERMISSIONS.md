@@ -15,7 +15,7 @@ The deployment script lists these and asks for confirmation before granting them
 | Exchange `View-Only Recipients` | Recipient, mailbox, folder statistics, migration and delicensing reads. |
 | Exchange `View-Only Configuration` | Organization holds and delicensing setting. |
 | Custom role from `Mail Recipients` | Only `Set-User -PermanentlyClearPreviousMailboxInfo` and `Expedite-Delicensing`, verified and corrected on every deployment; deployment fails if it cannot be restricted. Fallback: Exchange Recipient Administrator, only with approval (`allowBroadExchangeRole`). |
-| Storage Table Data Contributor | State, audit and locks. |
+| Storage Table Data Contributor | State, audit and locks. The engine could change audit rows; the copy in Log Analytics is outside its reach. |
 
 ## Web identity (App Service managed identity)
 

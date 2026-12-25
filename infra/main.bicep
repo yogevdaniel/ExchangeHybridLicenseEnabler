@@ -297,7 +297,8 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
     runbookType: 'PowerShell'
     runtimeEnvironment: runtime.name
     logProgress: false
-    logVerbose: false
+    // The engine writes only its audit copy to the verbose stream; diagnostic settings send it to Log Analytics.
+    logVerbose: true
     description: 'ExchangeHybridLicenseEnabler engine.'
   }
 }
@@ -311,7 +312,7 @@ resource setupRunbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-
     runbookType: 'PowerShell'
     runtimeEnvironment: runtime.name
     logProgress: false
-    logVerbose: false
+    logVerbose: true
     description: 'Deployment-only: seeds settings and runs health checks.'
   }
 }

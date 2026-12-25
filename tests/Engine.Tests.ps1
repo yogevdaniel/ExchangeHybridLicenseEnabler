@@ -57,7 +57,7 @@ BeforeAll {
 
     function Get-FakeResult { param($Key) InModuleScope ExLic.Engine -Parameters @{ r = $global:F.Tables[$Key] } { param($r) ConvertFrom-ExLicRow $r } }
     function Get-FakeState { param($Id) InModuleScope ExLic.Engine -Parameters @{ i = $Id } { param($i) Get-ExLicUserState $i } }
-    function Invoke-Run { param($Action = 'Scheduled') InModuleScope ExLic.Engine -Parameters @{ a = $Action } { param($a) Initialize-ExLicContext -StorageAccount 'fake' -ManagedGroupId $global:F.Group; Invoke-ExLicRun -Action $a } | Out-Null }
+    function Invoke-Run { param($Action = 'Scheduled') InModuleScope ExLic.Engine -Parameters @{ a = $Action } { param($a) Initialize-ExLicContext -StorageAccount 'fake' -ManagedGroupId $global:F.Group; Invoke-ExLicRun -Action $a } 4>$null | Out-Null }
     function Set-FakeSettings {
         param([hashtable]$Overrides = @{})
         InModuleScope ExLic.Engine -Parameters @{ o = $Overrides } {
@@ -141,6 +141,11 @@ Describe 'Engine scenarios' {
             [pscustomobject]@{ appRoleId = 'b4a1c2d3-3333-4c6e-9a01-5f2e8d7c6b03'; principalId = 'admins-group'; principalType = 'Group' }
         }
         Mock -ModuleName ExLic.Engine Get-ExLicDirectGroups { if ($UserId -eq 'member-oid') { 'admins-group' } }
+    }
+
+    It 'S3: copies every audit event to the job stream that goes to Log Analytics' {
+        $records = InModuleScope ExLic.Engine { Write-ExLicAudit -Action 'Probe' -Target @{ id = '1'; upn = 'a@contoso.test' } 4>&1 }
+        @($records | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] -and $_.Message -like 'AUDIT *"action":"Probe"*' }).Count | Should -Be 1
     }
 
     It 'S2: refuses an Admin action when the requester is not an app Admin' {

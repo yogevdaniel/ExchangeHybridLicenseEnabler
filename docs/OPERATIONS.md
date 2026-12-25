@@ -40,6 +40,7 @@ Extract the new release and rerun `Deploy-ExLicEnabler.ps1` with the same prefix
 - Deployment log: `exlic-deploy-*.log` (no tokens).
 - Manifest: Automation variable `ExLicManifest` and `exlic-manifest-<prefix>.json`.
 - Audit: `audit` table (read-only in the app), retained until the deployment is removed. Export CSV from Reports before removal.
+- Audit copy: each event is also written to the job's verbose stream and reaches Log Analytics (90 days), which the engine identity cannot change. Query: `AzureDiagnostics | where Category == "JobStreams" and ResultDescription startswith "AUDIT "`.
 
 ## Cost
 

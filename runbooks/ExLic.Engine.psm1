@@ -541,8 +541,15 @@ function Write-ExLicAudit {
         after        = & $trim $After
         runId        = $script:Ctx.RunId
     }
+    # Copied to the job's verbose stream, which diagnostic settings send to Log Analytics, where the engine
+    # identity cannot change it. -Verbose limits the stream to these lines.
+    $copy = [ordered]@{}
+    foreach ($k in 'timeUtc', 'actor', 'actorType', 'action', 'targetId', 'targetUpn', 'result', 'details', 'before', 'after', 'runId') {
+        $v = [string]$entity[$k]
+        $copy[$k] = if ($v.Length -gt 4000) { $v.Substring(0, 4000) } else { $v }
+    }
+    Write-Verbose "AUDIT $($copy | ConvertTo-Json -Compress)" -Verbose
     $null = Set-ExLicEntity 'audit' $entity -InsertOnly
-    Write-Output "AUDIT $Action $($Target.upn) $Result $Details" | Out-String | Write-Verbose
 }
 
 function Enter-ExLicLock {
