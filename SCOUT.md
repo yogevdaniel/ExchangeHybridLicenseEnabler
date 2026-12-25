@@ -2,10 +2,12 @@
 
 Updated 2026-12-25 for `main` at `6fb0d5e` (release v1.0.5).
 
+> **Read [`SCOUT-SYNC.md`](SCOUT-SYNC.md) first.** All items below are implemented on a branch; it says where, and what is left. This file remains the specification.
+
 - **Part A** - fix the bugs found in the code review.
 - **Part B** - new feature: short setup, config file, setup GUI, First Setup in the web app, and a Guide tab.
 
-The review was done on `2ed4720` (v1.0.4). Since then only `README.md`, `LICENSE` and `scripts/New-ExLicRelease.ps1` changed, so **every bug in Part A is still open except the missing license file**, and the line numbers for the engine, deployment and web code are still correct. Nothing in this file has been implemented yet.
+The review was done on `2ed4720` (v1.0.4). Since then only `README.md`, `LICENSE` and `scripts/New-ExLicRelease.ps1` changed, so **every bug in Part A is still open except the missing license file**, and the line numbers for the engine, deployment and web code are still correct. The descriptions below are of the code before the fixes.
 
 ## Summary
 
