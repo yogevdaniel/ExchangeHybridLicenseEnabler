@@ -475,6 +475,13 @@ Describe 'Engine scenarios' {
             (Get-FakeState 'dup').state | Should -Be 'Remediating'
         }
 
+        It 'E12: reads migration and organization hold data fresh before a deletion' {
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            Should -Invoke -ModuleName ExLic.Engine Get-ExLicMigration -ParameterFilter { $Fresh }
+            Should -Invoke -ModuleName ExLic.Engine Get-ExLicOrgConfig -ParameterFilter { $Fresh }
+        }
+
         It 'takes no action in <mode> mode' -ForEach @(@{ mode = 'ReportOnly'; state = 'Duplicate' }, @{ mode = 'ApprovalRequired'; state = 'NeedsReview' }) {
             Set-FakeSettings @{ mode = $mode }
             Set-FakeDuplicate 'dup'
@@ -561,9 +568,37 @@ Describe 'Exchange adapters' {
         function global:Get-MailUser { param($Identity) }
         # -Confirm lands in $args; declaring it crashes PSScriptAnalyzer 1.25.
         function global:Set-User { param($Identity, [switch]$PermanentlyClearPreviousMailboxInfo) }
+        function global:Get-MigrationUser { param($ResultSize) }
+        function global:Get-MoveRequest { param($Identity) }
     }
     AfterAll {
-        foreach ($name in 'Get-User', 'Get-Recipient', 'Get-Mailbox', 'Get-MailUser', 'Set-User') { Remove-Item "function:global:$name" }
+        foreach ($name in 'Get-User', 'Get-Recipient', 'Get-Mailbox', 'Get-MailUser', 'Set-User', 'Get-MigrationUser', 'Get-MoveRequest') { Remove-Item "function:global:$name" }
+    }
+
+    It 'E12: finds a migration by any proxy address or by mailbox GUID, not only the UPN' {
+        InModuleScope ExLic.Engine {
+            Initialize-ExLicContext
+            Mock Get-MigrationUser {
+                [pscustomobject]@{ Identity = 'old.name@contoso.com'; Status = 'Synced' }
+                [pscustomobject]@{ Identity = 'x@contoso.com'; MailboxGuid = '0f000000-0000-0000-0000-000000000001'; Status = 'Syncing' }
+            }
+            Mock Get-MoveRequest {}
+            Get-ExLicMigration -Identity 'g' -Addresses 'new@contoso.com', 'old.name@contoso.com' | Should -Be 'MigrationUser:Synced'
+            Get-ExLicMigration -Identity 'g' -Addresses 'other@contoso.com' -Guids '0f000000-0000-0000-0000-000000000001' | Should -Be 'MigrationUser:Syncing'
+            Get-ExLicMigration -Identity 'g' -Addresses 'other@contoso.com' | Should -BeNullOrEmpty
+            Should -Invoke Get-MigrationUser -Times 1 -Exactly
+            $null = Get-ExLicMigration -Identity 'g' -Addresses 'other@contoso.com' -Fresh
+            Should -Invoke Get-MigrationUser -Times 2 -Exactly
+        }
+    }
+
+    It 'E12: collects every proxy address of the user' {
+        InModuleScope ExLic.Engine {
+            Mock Get-User { [pscustomobject]@{ Guid = 'g'; ExternalDirectoryObjectId = 'obj-1'; UserPrincipalName = 'upn@contoso.com' } }
+            Mock Get-Recipient { [pscustomobject]@{ RecipientTypeDetails = 'MailUser'; ExchangeGuid = [guid]::NewGuid(); PrimarySmtpAddress = 'primary@contoso.com'; EmailAddresses = @('SMTP:primary@contoso.com', 'smtp:alias@contoso.com', 'X500:/o=org') } }
+            Mock Get-Mailbox {}
+            (Get-ExLicMailboxState -ObjectId 'obj-1').addresses | Sort-Object | Should -Be @('alias@contoso.com', 'primary@contoso.com', 'upn@contoso.com')
+        }
     }
 
     It 'E1: clears the previous mailbox only on the object with this Entra ID' {
