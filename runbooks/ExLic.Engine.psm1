@@ -13,6 +13,7 @@ $script:Ctx = @{
     MigrationUsers     = $null
     LockETag           = $null
     RunDeletions       = 0
+    UserErrors         = 0
 }
 
 # Service plans that provision a mailbox. Foundation, Analytics and Archive plans do not.
@@ -327,7 +328,8 @@ function Get-ExLicAccessToken {
     if ($cached -and $cached.expires -gt [datetime]::UtcNow.AddMinutes(5)) { return $cached.token }
     if (-not $env:IDENTITY_ENDPOINT) { throw 'No managed identity endpoint is available.' }
     $uri = "$($env:IDENTITY_ENDPOINT)?resource=$([uri]::EscapeDataString($Resource))&api-version=2019-08-01"
-    $r = Invoke-RestMethod -Uri $uri -Headers @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER; Metadata = 'True' }
+    try { $r = Invoke-RestMethod -Uri $uri -Headers @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER; Metadata = 'True' } }
+    catch { throw "Token acquisition failed: $($_.Exception.Message)" }
     $script:Ctx.Tokens[$Resource] = @{ token = $r.access_token; expires = [datetime]::UtcNow.AddMinutes(45) }
     $r.access_token
 }
@@ -846,6 +848,19 @@ function Test-ExLicBreaker {
 
 #endregion
 
+function Write-ExLicUserError {
+    <# Records an error on one user so the run can continue with the others; global failures stop the run. #>
+    param($Record, $ErrorRecord, [string]$During)
+    if ("$($ErrorRecord.Exception.Message)" -match 'Token acquisition failed|No managed identity endpoint|engine lock was lost') { throw $ErrorRecord }
+    $script:Ctx.UserErrors++
+    if ($Record.transient) { Write-Warning "$During failed for $($Record.upn): $($ErrorRecord.Exception.Message)"; return }
+    $Record.lastError = "$($During): $($ErrorRecord.Exception.Message)"
+    try {
+        Save-ExLicUserState $Record
+        Write-ExLicAudit -Action 'UserError' -Target $Record -Result 'Failed' -Details $Record.lastError
+    } catch { Write-Warning "Could not record the error for $($Record.upn): $($_.Exception.Message)" }
+}
+
 #region Additions
 
 function Test-ExLicTemporaryFailure {
@@ -869,49 +884,56 @@ function Invoke-ExLicAddBatch {
     $today = Get-ExLicLocalDate -Settings $Settings -NowUtc $now
     if ($Status.addedDate -ne $today) { $Status.addedDate = $today; $Status.addedToday = 0 }
     $allowed = [math]::Min([int]$Settings.batchSize, [int]$Settings.maxPerDay - [int]$Status.addedToday)
-    if (-not $Force) { $Status.lastBatchDate = $today }
-    if ($allowed -le 0) { return }
-    $queued = @(Get-ExLicUserStates | Where-Object { $_.state -eq 'Queued' -and (-not $_.retryAfterUtc -or ([datetime]$_.retryAfterUtc).ToUniversalTime() -le $now) } | Sort-Object { $_.queuedUtc })
+    $queued = @()
+    if ($allowed -gt 0) {
+        $queued = @(Get-ExLicUserStates | Where-Object { $_.state -eq 'Queued' -and (-not $_.retryAfterUtc -or ([datetime]$_.retryAfterUtc).ToUniversalTime() -le $now) } | Sort-Object { $_.queuedUtc })
+    }
     $added = 0
     $failures = 0
     foreach ($record in $queued) {
         if ($added -ge $allowed) { break }
         Update-ExLicLock
-        # Preflight runs again right before the add; the newly added users have not consumed seats yet.
-        $check = Invoke-ExLicPreflightCheck -Id $record.id -Settings $Settings -State $record -SeatOffset $added
-        if ($check.upn) { $record.upn = $check.upn }
-        if (-not $check.passed -and (Test-ExLicTemporaryFailure $check.reasons)) {
-            Set-ExLicDeferred -Record $record -Reasons $check.reasons
-            if ($check.reasons.code -contains 'NoSeat' -or ++$failures -ge $script:MaxConsecutiveCheckFailures) { break }
-            continue
-        }
-        $failures = 0
-        if (-not $check.passed) {
-            $before = $record.state
-            $record.state = 'Blocked'; $record.reasons = @($check.reasons)
-            Add-ExLicPreventedCount -Status $Status -Record $record
+        try {
+            # Preflight runs again right before the add; the newly added users have not consumed seats yet.
+            $check = Invoke-ExLicPreflightCheck -Id $record.id -Settings $Settings -State $record -SeatOffset $added
+            if ($check.upn) { $record.upn = $check.upn }
+            if (-not $check.passed -and (Test-ExLicTemporaryFailure $check.reasons)) {
+                Set-ExLicDeferred -Record $record -Reasons $check.reasons
+                if ($check.reasons.code -contains 'NoSeat' -or ++$failures -ge $script:MaxConsecutiveCheckFailures) { break }
+                continue
+            }
+            $failures = 0
+            if (-not $check.passed) {
+                $before = $record.state
+                $record.state = 'Blocked'; $record.reasons = @($check.reasons)
+                Add-ExLicPreventedCount -Status $Status -Record $record
+                Save-ExLicUserState $record
+                Write-ExLicAudit -Action 'PreflightBlocked' -Target $record -Before @{ state = $before } -After @{ state = 'Blocked' } -Details (($check.reasons.message) -join ' ')
+                continue
+            }
+            # Persist the baseline before the change so an interrupted run never loses it.
+            Add-ExLicKnownGuid $record $record.baselineExchangeGuid
+            Add-ExLicKnownGuid $record $check.exchangeGuid
+            $record.baselineExchangeGuid = $check.exchangeGuid
+            $record.exchangeGuid = $check.exchangeGuid
+            $record.recipientType = $check.recipientType
+            $record.classification = ''; $record.detectedGuid = ''; $record.retryAfterUtc = ''
             Save-ExLicUserState $record
-            Write-ExLicAudit -Action 'PreflightBlocked' -Target $record -Before @{ state = $before } -After @{ state = 'Blocked' } -Details (($check.reasons.message) -join ' ')
-            continue
+            # Count the seat before the change, so a job that dies afterwards cannot exceed the daily maximum.
+            $Status.addedToday = [int]$Status.addedToday + 1
+            Save-ExLicStatus $Status
+            try { Add-ExLicGroupMember -GroupId $Settings.groupId -UserId $record.id }
+            catch { $Status.addedToday = [int]$Status.addedToday - 1; Save-ExLicStatus $Status; throw }
+            $record.state = 'Added'; $record.addedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
+            Save-ExLicUserState $record
+            Write-ExLicAudit -Action 'AddedToGroup' -Target $record -After @{ state = 'Added'; baselineExchangeGuid = $check.exchangeGuid; groupId = $Settings.groupId }
+            $added++
+        } catch {
+            Write-ExLicUserError -Record $record -ErrorRecord $_ -During 'Add'
         }
-        # Persist the baseline before the change so an interrupted run never loses it.
-        Add-ExLicKnownGuid $record $record.baselineExchangeGuid
-        Add-ExLicKnownGuid $record $check.exchangeGuid
-        $record.baselineExchangeGuid = $check.exchangeGuid
-        $record.exchangeGuid = $check.exchangeGuid
-        $record.recipientType = $check.recipientType
-        $record.classification = ''; $record.detectedGuid = ''; $record.retryAfterUtc = ''
-        Save-ExLicUserState $record
-        # Count the seat before the change, so a job that dies afterwards cannot exceed the daily maximum.
-        $Status.addedToday = [int]$Status.addedToday + 1
-        Save-ExLicStatus $Status
-        try { Add-ExLicGroupMember -GroupId $Settings.groupId -UserId $record.id }
-        catch { $Status.addedToday = [int]$Status.addedToday - 1; Save-ExLicStatus $Status; throw }
-        $record.state = 'Added'; $record.addedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
-        Save-ExLicUserState $record
-        Write-ExLicAudit -Action 'AddedToGroup' -Target $record -After @{ state = 'Added'; baselineExchangeGuid = $check.exchangeGuid; groupId = $Settings.groupId }
-        $added++
     }
+    # Recorded after the batch, so a run that stops early does not lose the day's batch.
+    if (-not $Force) { $Status.lastBatchDate = $today }
     Write-Output "Added $added user(s) to the managed group."
 }
 
@@ -954,99 +976,111 @@ function Invoke-ExLicMonitor {
     }
 
     foreach ($m in $members) {
-        $record = $records[[string]$m.id]
-        if ($record -and $m.userPrincipalName -and $record.upn -ne $m.userPrincipalName) {
-            $record.upn = [string]$m.userPrincipalName; Save-ExLicUserState $record
+        try {
+            Update-ExLicMember -Member $m -Records $records -Settings $Settings -Status $Status -OnlyIds $OnlyIds -Now $now
+        } catch {
+            $failed = $records[[string]$m.id] ?? @{ id = [string]$m.id; upn = [string]$m.userPrincipalName; transient = $true }
+            Write-ExLicUserError -Record $failed -ErrorRecord $_ -During 'Check'
         }
-        if (-not $record -or $record.state -in 'Queued', 'Blocked', 'Removed', 'Remediated') {
-            # A queued user with a saved baseline was added by a run that stopped before recording it.
-            $source = if ($record -and $record.state -eq 'Queued' -and $record.baselineExchangeGuid) { 'App' } else { 'Outside' }
-            $previous = $record.state
-            if (-not $record) { $record = New-ExLicUserRecord -User $m -State 'Added' -Source $source; $records[[string]$m.id] = $record }
-            $record.state = 'Added'; $record.source = $source; $record.addedUtc = $now.ToString('o'); $record.removedByEngine = $false
-            $record.classification = ''; $record.detectedGuid = ''
-            if ($source -eq 'Outside') {
-                $record.reasons = @((New-ExLicReason AddedOutside))
-                Write-ExLicAudit -Action 'DetectedOutsideAddition' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; source = $source }
-            } else {
-                $record.reasons = @()
-                Write-ExLicAudit -Action 'AddedToGroup' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; recovered = $true }
-            }
-            Save-ExLicUserState $record
-        }
-        if ($record.remediationStep -or $record.approvedBy -or $record.state -eq 'Kept') { continue }
-        if ($OnlyIds -and $OnlyIds -notcontains $record.id) { continue }
-        if (-not $OnlyIds -and -not (Test-ExLicUserDue -State $record -Settings $Settings -NowUtc $now)) { continue }
-        Update-ExLicLock
-
-        $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
-        if (-not $facts.mailbox.found) {
-            # Unknown: Exchange could not be read, so nothing changes and the next run checks again.
-            $record.lastError = if ($facts.errors.Count) { $facts.errors -join '; ' } else { 'The user was not found in Exchange Online.' }
-            Save-ExLicUserState $record
-            continue
-        }
-        $record.lastError = ''
-        $record.lastCheckedUtc = (Get-ExLicNow).ToString('o')
-        $record.recipientType = [string]$facts.mailbox.recipientType
-        $record.exchangeGuid = [string]$facts.mailbox.exchangeGuid
-        if (-not $facts.mailbox.hasMailbox -and $facts.mailbox.recipientType -eq 'MailUser') { Add-ExLicKnownGuid $record $facts.mailbox.exchangeGuid }
-        $result = Get-ExLicClassification -Facts $facts -BaselineGuid (Get-ExLicKnownGuids $record) -AddedOutside ($record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
-        $before = @{ state = $record.state; classification = $record.classification }
-
-        switch ($result.classification) {
-            'NoMailbox' {
-                $record.detectedGuid = ''
-                if ($record.state -in 'Duplicate', 'NeedsReview') {
-                    $record.state = 'Added'; $record.classification = ''; $record.reasons = @()
-                    Write-ExLicAudit -Action 'MailboxNoLongerPresent' -Target $record -Before $before -After @{ state = 'Added' }
-                }
-                if ($record.state -eq 'Added' -and $record.addedUtc -and $facts.errors.Count -eq 0 -and
-                    (Test-ExLicExpectedMailUser -Mailbox $facts.mailbox -Record $record) -and
-                    ($now - ([datetime]$record.addedUtc).ToUniversalTime()).TotalHours -ge [double]$Settings.observationHours) {
-                    $record.state = 'Protected'; $record.protectedUtc = $now.ToString('o'); $record.reasons = @()
-                    Write-ExLicAudit -Action 'Protected' -Target $record -Before $before -After @{ state = 'Protected' }
-                }
-            }
-            'Migrated' {
-                if ($record.state -ne 'Migrated') {
-                    $record.state = 'Migrated'; $record.classification = 'Migrated'; $record.reasons = @($result.reasons)
-                    Write-ExLicAudit -Action 'ClassifiedMigrated' -Target $record -Before $before -After @{ state = 'Migrated'; exchangeGuid = $record.exchangeGuid } -Details ($result.reasons.message -join ' ')
-                }
-            }
-            default {
-                $record.evidence = New-ExLicEvidence -Facts $facts -Record $record
-                $record.reasons = @($result.reasons)
-                $isNew = $record.classification -ne $result.classification
-                # A new cloud mailbox, whatever its content, counts toward the circuit breaker.
-                $guid = [string]$facts.mailbox.exchangeGuid
-                $newMailbox = if ($record.detectedGuid) { $record.detectedGuid -ne $guid } else { $record.classification -notin 'Duplicate', 'Uncertain' }
-                if ($newMailbox) {
-                    $record.detectedUtc = $now.ToString('o')
-                    $record.detections = @(Get-ExLicRecentTimes $record.detections $now.AddHours(-2 * $script:BreakerWindowHours)) + $record.detectedUtc
-                }
-                $record.detectedGuid = $guid
-                $record.classification = $result.classification
-                if ($result.classification -eq 'Duplicate') {
-                    if ($Settings.mode -eq 'ApprovalRequired') {
-                        $record.state = 'NeedsReview'; $record.reasons += New-ExLicReason ApprovalRequired
-                    } else {
-                        $record.state = 'Duplicate'
-                    }
-                } else {
-                    $record.state = 'NeedsReview'
-                }
-                if ($isNew) {
-                    Write-ExLicAudit -Action "Classified$($result.classification)" -Target $record -Before $before -After @{ state = $record.state; evidence = $record.evidence } -Details ($result.reasons.message -join ' ')
-                }
-                Save-ExLicUserState $record
-                if ($newMailbox) { Test-ExLicBreaker -Settings $Settings -Status $Status -Records @($records.Values) }
-            }
-        }
-        Save-ExLicUserState $record
     }
 
     Test-ExLicBreaker -Settings $Settings -Status $Status -Records @($records.Values)
+}
+
+function Update-ExLicMember {
+    <# Detects and classifies one group member. #>
+    param($Member, [hashtable]$Records, $Settings, $Status, [string[]]$OnlyIds, [datetime]$Now)
+    $record = $Records[[string]$Member.id]
+    if ($record -and $Member.userPrincipalName -and $record.upn -ne $Member.userPrincipalName) {
+        $record.upn = [string]$Member.userPrincipalName; Save-ExLicUserState $record
+    }
+    if (-not $record -or $record.state -in 'Queued', 'Blocked', 'Removed', 'Remediated') {
+        # A queued user with a saved baseline was added by a run that stopped before recording it.
+        $source = if ($record -and $record.state -eq 'Queued' -and $record.baselineExchangeGuid) { 'App' } else { 'Outside' }
+        $previous = $record.state
+        if (-not $record) { $record = New-ExLicUserRecord -User $Member -State 'Added' -Source $source; $Records[[string]$Member.id] = $record }
+        $record.state = 'Added'; $record.source = $source; $record.addedUtc = $Now.ToString('o'); $record.removedByEngine = $false
+        $record.classification = ''; $record.detectedGuid = ''
+        if ($source -eq 'Outside') {
+            $record.reasons = @((New-ExLicReason AddedOutside))
+            Write-ExLicAudit -Action 'DetectedOutsideAddition' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; source = $source }
+        } else {
+            $record.reasons = @()
+            Write-ExLicAudit -Action 'AddedToGroup' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; recovered = $true }
+        }
+        Save-ExLicUserState $record
+    }
+    if ($record.remediationStep -or $record.approvedBy -or $record.state -eq 'Kept') { return }
+    if ($OnlyIds -and $OnlyIds -notcontains $record.id) { return }
+    if (-not $OnlyIds -and -not (Test-ExLicUserDue -State $record -Settings $Settings -NowUtc $Now)) { return }
+    Update-ExLicLock
+
+    $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
+    if (-not $facts.mailbox.found) {
+        # Unknown: Exchange could not be read, so nothing changes and the next run checks again.
+        $record.lastError = if ($facts.errors.Count) { $facts.errors -join '; ' } else { 'The user was not found in Exchange Online.' }
+        Save-ExLicUserState $record
+        return
+    }
+    $record.lastError = ''
+    $record.lastCheckedUtc = (Get-ExLicNow).ToString('o')
+    $record.recipientType = [string]$facts.mailbox.recipientType
+    $record.exchangeGuid = [string]$facts.mailbox.exchangeGuid
+    if (-not $facts.mailbox.hasMailbox -and $facts.mailbox.recipientType -eq 'MailUser') { Add-ExLicKnownGuid $record $facts.mailbox.exchangeGuid }
+    $result = Get-ExLicClassification -Facts $facts -BaselineGuid (Get-ExLicKnownGuids $record) -AddedOutside ($record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
+    $before = @{ state = $record.state; classification = $record.classification }
+
+    switch ($result.classification) {
+        'NoMailbox' {
+            $record.detectedGuid = ''
+            if ($record.state -in 'Duplicate', 'NeedsReview') {
+                $record.state = 'Added'; $record.classification = ''; $record.reasons = @()
+                Write-ExLicAudit -Action 'MailboxNoLongerPresent' -Target $record -Before $before -After @{ state = 'Added' }
+            }
+            if ($record.state -eq 'Added' -and $record.addedUtc -and $facts.errors.Count -eq 0 -and
+                (Test-ExLicExpectedMailUser -Mailbox $facts.mailbox -Record $record) -and
+                ($Now - ([datetime]$record.addedUtc).ToUniversalTime()).TotalHours -ge [double]$Settings.observationHours) {
+                $record.state = 'Protected'; $record.protectedUtc = $Now.ToString('o'); $record.reasons = @()
+                Write-ExLicAudit -Action 'Protected' -Target $record -Before $before -After @{ state = 'Protected' }
+            }
+        }
+        'Migrated' {
+            if ($record.state -ne 'Migrated') {
+                $record.state = 'Migrated'; $record.classification = 'Migrated'; $record.reasons = @($result.reasons)
+                Write-ExLicAudit -Action 'ClassifiedMigrated' -Target $record -Before $before -After @{ state = 'Migrated'; exchangeGuid = $record.exchangeGuid } -Details ($result.reasons.message -join ' ')
+            }
+        }
+        default {
+            $record.evidence = New-ExLicEvidence -Facts $facts -Record $record
+            $record.reasons = @($result.reasons)
+            $isNew = $record.classification -ne $result.classification
+            # A new cloud mailbox, whatever its content, counts toward the circuit breaker.
+            $guid = [string]$facts.mailbox.exchangeGuid
+            $newMailbox = if ($record.detectedGuid) { $record.detectedGuid -ne $guid } else { $record.classification -notin 'Duplicate', 'Uncertain' }
+            if ($newMailbox) {
+                $record.detectedUtc = $Now.ToString('o')
+                $record.detections = @(Get-ExLicRecentTimes $record.detections $Now.AddHours(-2 * $script:BreakerWindowHours)) + $record.detectedUtc
+            }
+            $record.detectedGuid = $guid
+            $record.classification = $result.classification
+            if ($result.classification -eq 'Duplicate') {
+                if ($Settings.mode -eq 'ApprovalRequired') {
+                    $record.state = 'NeedsReview'; $record.reasons += New-ExLicReason ApprovalRequired
+                } else {
+                    $record.state = 'Duplicate'
+                }
+            } else {
+                $record.state = 'NeedsReview'
+            }
+            if ($isNew) {
+                Write-ExLicAudit -Action "Classified$($result.classification)" -Target $record -Before $before -After @{ state = $record.state; evidence = $record.evidence } -Details ($result.reasons.message -join ' ')
+            }
+            # Saved before the breaker runs, so the detection survives a job that dies here.
+            Save-ExLicUserState $record
+            if ($newMailbox) { Test-ExLicBreaker -Settings $Settings -Status $Status -Records @($Records.Values) }
+        }
+    }
+    Save-ExLicUserState $record
 }
 
 function New-ExLicEvidence {
@@ -1266,6 +1300,8 @@ function Invoke-ExLicRemediation {
         } catch {
             Write-ExLicAudit -Action 'RemediationError' -Target $record -Result 'Failed' -Details "$($record.remediationStep): $($_.Exception.Message)"
             Write-Warning "Remediation of $($record.upn) failed at $($record.remediationStep): $($_.Exception.Message)"
+            if ("$($_.Exception.Message)" -match 'Token acquisition failed|engine lock was lost') { throw }
+            $script:Ctx.UserErrors++
         }
     }
 }
@@ -1467,7 +1503,8 @@ function Update-ExLicStatus {
     if ($counts['NeedsReview']) { $alerts += @{ severity = 'warning'; code = 'NeedsReview'; args = @([string]$counts['NeedsReview']) } }
     $outside = @($records | Where-Object { $_.source -eq 'Outside' -and $_.state -eq 'Added' }).Count
     if ($outside) { $alerts += @{ severity = 'warning'; code = 'AddedOutside'; args = @([string]$outside) } }
-    if ($Outcome -ne 'Success') { $alerts += @{ severity = 'error'; code = 'RunFailed'; args = @($ErrorText) } }
+    if ($Outcome -eq 'Failed') { $alerts += @{ severity = 'error'; code = 'RunFailed'; args = @($ErrorText) } }
+    if ($Outcome -eq 'PartialSuccess') { $alerts += @{ severity = 'warning'; code = 'UserErrors'; args = @([string]$script:Ctx.UserErrors) } }
     $interval = [int]$Settings.monitorIntervalMinutes
     $next = $now.Date.AddHours($now.Hour).AddMinutes([math]::Floor($now.Minute / $interval + 1) * $interval)
     $Status.counts = $counts
@@ -1497,6 +1534,7 @@ function Invoke-ExLicRun {
     param([ValidateSet('Scheduled', 'ProcessRequests', 'Preflight', 'AddBatch', 'Monitor', 'Remediate')][string]$Action = 'Scheduled')
     if (-not (Enter-ExLicLock)) { Write-Warning 'Another run holds the lock; nothing was done.'; return }
     $script:Ctx.RunDeletions = 0
+    $script:Ctx.UserErrors = 0
     $settings = $null; $status = $null
     try {
         $settings = Get-ExLicSettings
@@ -1531,7 +1569,7 @@ function Invoke-ExLicRun {
         }
         # Requests that arrived while this run was busy.
         $null = Invoke-ExLicPendingRequests -Settings $settings -Status $status
-        Update-ExLicStatus -Settings $settings -Status $status -Action $Action -Outcome 'Success'
+        Update-ExLicStatus -Settings $settings -Status $status -Action $Action -Outcome $(if ($script:Ctx.UserErrors) { 'PartialSuccess' } else { 'Success' })
     } catch {
         if ($settings -and $status) { Update-ExLicStatus -Settings $settings -Status $status -Action $Action -Outcome 'Failed' -ErrorText $_.Exception.Message }
         throw

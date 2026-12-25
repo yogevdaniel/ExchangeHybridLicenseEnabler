@@ -128,6 +128,7 @@
     "Paused": "Additions are paused: {0}",
     "NeedsReview": "{0} user(s) are waiting for review.",
     "AddedOutside": "{0} user(s) were added to the group outside this application.",
+    "UserErrors": "{0} users could not be processed in the last run.",
     "RunFailed": "The last engine run failed: {0}"
   },
   "audit": {
@@ -146,6 +147,7 @@
     "ClassifiedUncertain": "Classified as uncertain",
     "CircuitBreakerTripped": "Circuit breaker tripped",
     "CircuitBreakerReset": "Circuit breaker reset",
+    "UserError": "User could not be processed",
     "RemediationStarted": "Remediation started",
     "EvidenceRecorded": "Evidence recorded",
     "RemovedFromGroup": "Removed from group",
@@ -175,7 +177,8 @@
     "Success": "Success",
     "Failed": "Failed",
     "Denied": "Denied",
-    "Skipped": "Skipped"
+    "Skipped": "Skipped",
+    "PartialSuccess": "Partial success"
   },
   "steps": {
     "Evidence": "Recording evidence",

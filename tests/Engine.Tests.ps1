@@ -669,6 +669,30 @@ Describe 'Engine scenarios' {
         @($ids | Where-Object { (Get-FakeState $_).state -eq 'Queued' }).Count | Should -Be 3
     }
 
+    It 'E9: one failing user does not stop the others, and the run reports partial success' {
+        foreach ($id in 'a', 'b') { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = 'a', 'b' } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'b'
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Mock -ModuleName ExLic.Engine Get-ExLicDirectoryUser { throw 'Graph failure for a' } -ParameterFilter { $Id -eq 'a' }
+        Invoke-Run
+        (Get-FakeState 'b').state | Should -Be 'Remediated'
+        (Get-FakeState 'a').lastError | Should -Match 'Graph failure'
+        (InModuleScope ExLic.Engine { Get-ExLicStatus }).lastRunResult | Should -Be 'PartialSuccess'
+    }
+
+    It 'E9: a failing add does not lose the rest of the day''s batch' {
+        foreach ($id in 'a', 'b') { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = 'a', 'b' } | Out-Null
+        Mock -ModuleName ExLic.Engine Add-ExLicGroupMember { throw 'boom' } -ParameterFilter { $UserId -eq 'a' }
+        Invoke-Run
+        $global:F.Added | Should -Contain 'b'
+        $status = InModuleScope ExLic.Engine { Get-ExLicStatus }
+        $status.lastBatchDate | Should -Be '2026-12-27'
+        $status.addedToday | Should -Be 1
+    }
+
     It 'respects batch size and the daily maximum' {
         Set-FakeSettings @{ batchSize = 2; maxPerDay = 3 }
         $ids = 'a', 'b', 'c', 'd', 'e'

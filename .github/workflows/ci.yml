@@ -27,8 +27,9 @@ jobs:
       - name: ScriptAnalyzer
         shell: pwsh
         run: |
-          # -ErrorAction Stop: an analyzer crash must fail the job, not skip files silently.
-          $issues = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1 -ErrorAction Stop)
+          # One file at a time: -Recurse fails intermittently inside the analyzer. -ErrorAction Stop keeps a crash from skipping files silently.
+          $issues = @(Get-ChildItem -Recurse -File -Include *.ps1, *.psm1, *.psd1 | Where-Object FullName -notmatch '[\\/](node_modules|release)[\\/]' |
+              ForEach-Object { Invoke-ScriptAnalyzer -Path $_.FullName -Settings ./PSScriptAnalyzerSettings.psd1 -ErrorAction Stop })
           $issues | Format-Table RuleName, ScriptName, Line, Message -AutoSize -Wrap
           if ($issues.Count) { exit 1 }
 

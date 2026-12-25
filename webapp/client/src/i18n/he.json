@@ -128,6 +128,7 @@
     "Paused": "ההוספות מושהות: {0}",
     "NeedsReview": "{0} משתמשים ממתינים לסקירה.",
     "AddedOutside": "{0} משתמשים נוספו לקבוצה מחוץ לאפליקציה.",
+    "UserErrors": "לא ניתן היה לעבד {0} משתמשים בהרצה האחרונה.",
     "RunFailed": "הרצת המנוע האחרונה נכשלה: {0}"
   },
   "audit": {
@@ -146,6 +147,7 @@
     "ClassifiedUncertain": "סווג כלא ודאי",
     "CircuitBreakerTripped": "מפסק הבטיחות הופעל",
     "CircuitBreakerReset": "מפסק הבטיחות אופס",
+    "UserError": "לא ניתן היה לעבד משתמש",
     "RemediationStarted": "התיקון התחיל",
     "EvidenceRecorded": "נשמרו ראיות",
     "RemovedFromGroup": "הוסר מהקבוצה",
@@ -175,7 +177,8 @@
     "Success": "הצלחה",
     "Failed": "כישלון",
     "Denied": "נדחה",
-    "Skipped": "דולג"
+    "Skipped": "דולג",
+    "PartialSuccess": "הצלחה חלקית"
   },
   "steps": {
     "Evidence": "איסוף ראיות",
