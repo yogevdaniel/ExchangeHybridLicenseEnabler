@@ -797,6 +797,24 @@ function Publish-ExLicRunbook {
     Write-ExLicLog "Runbook $Name published." Success
 }
 
+function Invoke-ExLicWithSetupRunbook {
+    <# The web identity can start any runbook in the account, so the setup runbook exists only while deploying. #>
+    param([string]$AutomationId, [scriptblock]$Action)
+    $done = $false
+    try {
+        Publish-ExLicRunbook -AutomationId $AutomationId -Name $script:SetupRunbookName
+        & $Action
+        $done = $true
+    } finally {
+        try {
+            $null = Invoke-ExLicArm -Method DELETE -Path "$AutomationId/runbooks/$($script:SetupRunbookName)?api-version=2023-11-01" -AllowNotFound
+        } catch {
+            Write-ExLicLog "Delete the runbook $($script:SetupRunbookName) from the Automation account: $($_.Exception.Message)" Error
+            if ($done) { throw }
+        }
+    }
+}
+
 function Set-ExLicSchedules {
     param([string]$AutomationId, [int]$IntervalMinutes)
     $links = @((Invoke-ExLicArm -Path "$AutomationId/jobSchedules?api-version=2023-11-01").value | Where-Object { $_.properties.runbook.name -eq $script:RunbookName })
@@ -993,26 +1011,27 @@ function Invoke-ExLicDeployment {
 
         Write-ExLicLog 'Runbooks, schedules and settings' Step
         Publish-ExLicRunbook -AutomationId $automationId -Name $script:RunbookName
-        Publish-ExLicRunbook -AutomationId $automationId -Name $script:SetupRunbookName
-        $settings = @{
-            groupId = $groupId; groupName = $answers.managedGroupName; skuId = $answers.skuId; skuPartNumber = $answers.skuPartNumber
-            mode = $answers.mode; batchSize = $answers.batchSize; maxPerDay = $answers.maxPerDay
-            monitorIntervalMinutes = $answers.monitorIntervalMinutes; observationHours = $answers.observationHours
-            circuitBreakerThreshold = $answers.circuitBreakerThreshold
-            addSchedule = @{ enabled = $true; days = @("$($answers.scheduleDays)" -split '\s*,\s*' | ForEach-Object { [int]$_ }); time = $answers.scheduleTime; timeZone = $answers.timeZone }
+        Invoke-ExLicWithSetupRunbook -AutomationId $automationId -Action {
+            $settings = @{
+                groupId = $groupId; groupName = $answers.managedGroupName; skuId = $answers.skuId; skuPartNumber = $answers.skuPartNumber
+                mode = $answers.mode; batchSize = $answers.batchSize; maxPerDay = $answers.maxPerDay
+                monitorIntervalMinutes = $answers.monitorIntervalMinutes; observationHours = $answers.observationHours
+                circuitBreakerThreshold = $answers.circuitBreakerThreshold
+                addSchedule = @{ enabled = $true; days = @("$($answers.scheduleDays)" -split '\s*,\s*' | ForEach-Object { [int]$_ }); time = $answers.scheduleTime; timeZone = $answers.timeZone }
+            }
+            $settingsB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($settings | ConvertTo-Json -Depth 5 -Compress)))
+            Invoke-ExLicRetry -What 'storage permissions' -Attempts 5 -Seconds 30 {
+                Invoke-ExLicRunbookJob -AutomationId $automationId -Parameters @{ Action = 'Initialize'; SettingsBase64 = $settingsB64; ResetSettings = "$([bool]$Options.ResetSettings)" }
+            } | ForEach-Object { Write-ExLicLog $_.Trim() }
+            Set-ExLicSchedules -AutomationId $automationId -IntervalMinutes $answers.monitorIntervalMinutes
+
+            Write-ExLicLog 'Web app' Step
+            Publish-ExLicWebApp -SiteName $outputs.webAppName
+            Save-ExLicManifest -AutomationId $automationId -Manifest $manifest -Folder (Get-Location)
+
+            Write-ExLicLog 'Health check' Step
+            Test-ExLicDeploymentHealth -AutomationId $automationId -WebUrl $outputs.webUrl
         }
-        $settingsB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($settings | ConvertTo-Json -Depth 5 -Compress)))
-        Invoke-ExLicRetry -What 'storage permissions' -Attempts 5 -Seconds 30 {
-            Invoke-ExLicRunbookJob -AutomationId $automationId -Parameters @{ Action = 'Initialize'; SettingsBase64 = $settingsB64; ResetSettings = "$([bool]$Options.ResetSettings)" }
-        } | ForEach-Object { Write-ExLicLog $_.Trim() }
-        Set-ExLicSchedules -AutomationId $automationId -IntervalMinutes $answers.monitorIntervalMinutes
-
-        Write-ExLicLog 'Web app' Step
-        Publish-ExLicWebApp -SiteName $outputs.webAppName
-        Save-ExLicManifest -AutomationId $automationId -Manifest $manifest -Folder (Get-Location)
-
-        Write-ExLicLog 'Health check' Step
-        Test-ExLicDeploymentHealth -AutomationId $automationId -WebUrl $outputs.webUrl
         Write-ExLicLog "`nDeployment complete. Web app: $($outputs.webUrl)" Success
     } catch {
         Write-ExLicLog $_.Exception.Message Error

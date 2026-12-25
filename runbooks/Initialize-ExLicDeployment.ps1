@@ -1,4 +1,5 @@
-# Deployment-only runbook (seed settings, health check). The web app identity has no rights on it.
+# Deployment-only runbook (seed settings, health check). Deployment deletes it afterwards, because the web
+# app identity can start any published runbook in the Automation account.
 param(
     [ValidateSet('Initialize', 'HealthCheck')]
     [string]$Action = 'HealthCheck',

@@ -21,7 +21,7 @@ flowchart LR
 | Component | Purpose |
 |-----------|---------|
 | `Invoke-ExLicEngine` runbook (PowerShell 7.4) | All state changes: preflight, additions, monitoring, remediation, web requests. |
-| `Initialize-ExLicDeployment` runbook | Deployment only: seeds settings and runs health checks. The web identity has no rights on it. |
+| `Initialize-ExLicDeployment` runbook | Deployment only: seeds settings and runs health checks. Deployment deletes it when it finishes, because the web identity can start any published runbook in the account. |
 | Web app | Reads tables, writes request rows, starts the engine. Never calls Exchange or changes groups. |
 | Storage tables | `config`, `users`, `requests`, `audit`, `metrics`, `locks`. Entra authentication only, shared keys disabled. |
 | Network security perimeter | Lets only identities from this subscription reach storage, while public network access stays closed. |

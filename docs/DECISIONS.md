@@ -24,7 +24,7 @@
 - **Users added outside the app are never deleted automatically**, even when the mailbox looks empty.
 - **Remediation modes apply to deletions.** `ReportOnly` and `ApprovalRequired` still allow controlled additions. An Admin approval is honoured in every mode, but never overrides a hold, a migration or a baseline GUID match.
 - **Network security perimeter for state storage.** Governance policies commonly force storage public network access off, and Automation cloud jobs cannot use private endpoints. An NSP admits identities from the subscription only, without policy exemptions.
-- **A second runbook for deployment actions**, so the web identity (which can start the engine) cannot change deployment settings.
+- **A second runbook for deployment actions, removed after deployment.** The web identity's `Automation Job Operator` role covers the whole account, so it could start any published runbook; only the engine is left published.
 - **Ownership markers** (resource group tag, group description, app tag, administrative unit description) let rerun and removal work after a partially failed deployment.
 - **Regions** may have Automation or App Service quota limits; pick another region if deployment reports a quota error.
 - **Azure resources use the prefix**; one deployment per prefix and subscription.

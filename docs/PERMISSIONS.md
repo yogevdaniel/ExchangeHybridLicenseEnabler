@@ -23,7 +23,7 @@ The deployment script lists these and asks for confirmation before granting them
 | Graph `User.Read.All`, `GroupMember.Read.All` | Search users and source groups for rollout (read only). |
 | Storage Table Data Reader | Show state and audit. |
 | Storage Table Data Contributor on `requests` only | Write requests. |
-| Automation Job Operator (account) and Runbook Operator (engine runbook) | Start the engine and read job status. |
+| Automation Job Operator (account) and Runbook Operator (engine runbook) | Start the engine and read job status. Job Operator can start any published runbook in the account, so deployment leaves only the engine published. |
 
 No Exchange permissions and no ability to change groups.
 

@@ -182,6 +182,18 @@ Describe 'D3: broader permissions need consent and are withdrawn' {
     }
 }
 
+Describe 'S1: the setup runbook exists only while deploying' {
+    It 'is removed even when a deployment step fails' {
+        InModuleScope ExLic.Deploy {
+            Mock Publish-ExLicRunbook {}
+            $script:deleted = $null
+            Mock Invoke-ExLicArm { if ($Method -eq 'DELETE') { $script:deleted = $Path } }
+            { Invoke-ExLicWithSetupRunbook -AutomationId '/aa' -Action { throw 'health check failed' } } | Should -Throw '*health check failed*'
+            $script:deleted | Should -BeLike '/aa/runbooks/Initialize-ExLicDeployment*'
+        }
+    }
+}
+
 Describe 'Upgrade defaults' {
     It 'offers the region of the existing resources, not of their resource group' {
         InModuleScope ExLic.Deploy {
