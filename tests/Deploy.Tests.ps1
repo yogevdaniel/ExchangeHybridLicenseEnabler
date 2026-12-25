@@ -1,7 +1,23 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.5.0' }
 
 BeforeAll {
+    # Pester can only mock commands that exist, so stand in for the Az cmdlets when the modules are not installed.
+    $script:Stubs = @{
+        'Invoke-AzRestMethod' = { param($Method, $Path, $Uri, $Payload) }
+        'Get-AzContext'       = { }
+        'Set-AzContext'       = { param($SubscriptionId) }
+    }
+    $script:Added = foreach ($name in $script:Stubs.Keys) {
+        if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+            Set-Item "function:global:$name" $script:Stubs[$name]
+            $name
+        }
+    }
     Import-Module (Join-Path $PSScriptRoot '..\scripts\ExLic.Deploy.psm1') -Force -DisableNameChecking
+}
+
+AfterAll {
+    foreach ($name in $script:Added) { Remove-Item "function:global:$name" }
 }
 
 Describe 'Deployment quota handling' {
