@@ -176,7 +176,6 @@ export interface Page<T> {
 }
 
 export interface ActivityPage extends Page<AuditEntry> {
-  actions: string[];
   truncated: boolean;
 }
 

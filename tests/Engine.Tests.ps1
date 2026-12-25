@@ -823,6 +823,77 @@ Describe 'Engine scenarios' {
         $s.approvedBy | Should -BeNullOrEmpty
     }
 
+    It 'E14: a run that spends its time stops, and the next one starts with the users it did not reach' {
+        foreach ($id in 'a', 'b', 'c') { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('a', 'b', 'c') } | Out-Null
+        Invoke-Run AddBatch
+        Mock -ModuleName ExLic.Engine Update-ExLicLock { $global:F.Now = $global:F.Now.AddMinutes(35) }
+        Invoke-Run Monitor
+        $status = InModuleScope ExLic.Engine { Get-ExLicStatus }
+        $status.unchecked | Should -Be 1
+        $status.alerts.code | Should -Contain 'Unchecked'
+        $left = 'a', 'b', 'c' | Where-Object { -not (Get-FakeState $_).lastCheckedUtc }
+        @($left).Count | Should -Be 1
+        Invoke-Run Monitor
+        (Get-FakeState $left).lastCheckedUtc | Should -Not -BeNullOrEmpty
+    }
+
+    It 'E15: a kept mailbox can return to review, and leaves the list when the user leaves the group' {
+        $null = New-FakeUser -Id 'keep'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('keep') } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'keep'
+        $global:F.Users.keep.content = @{ hasUserContent = $true; userItems = 2; totalItems = 5; totalSize = '1 MB'; folders = @() }
+        Invoke-Run
+        Add-FakeRequest -Type Reject -Payload @{ id = 'keep'; note = '' } | Out-Null
+        Invoke-Run
+        (Get-FakeState 'keep').state | Should -Be 'Kept'
+        $operator = Add-FakeRequest -Type Reopen -Payload @{ id = 'keep' } -Role Operator
+        Invoke-Run ProcessRequests
+        (Get-FakeResult $operator).status | Should -Be 'Failed'
+        Add-FakeRequest -Type Reopen -Payload @{ id = 'keep' } | Out-Null
+        Invoke-Run
+        (Get-FakeState 'keep').state | Should -Be 'NeedsReview'
+        Add-FakeRequest -Type Reject -Payload @{ id = 'keep'; note = '' } | Out-Null
+        Invoke-Run
+        $null = $global:F.Members.Remove('keep')
+        Invoke-Run
+        (Get-FakeState 'keep').state | Should -Be 'Kept' -Because 'one missing read is not enough'
+        Invoke-Run
+        (Get-FakeState 'keep').state | Should -Be 'Removed'
+    }
+
+    It 'E16: in ReportOnly a duplicate raises an alert, stays in place and can be approved' {
+        Set-FakeSettings @{ mode = 'ReportOnly' }
+        $null = New-FakeUser -Id 'rep'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('rep') } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'rep'
+        Invoke-Run
+        Invoke-Run
+        (Get-FakeState 'rep').state | Should -Be 'Duplicate'
+        $global:F.Removed | Should -BeNullOrEmpty
+        (InModuleScope ExLic.Engine { Get-ExLicStatus }).alerts.code | Should -Contain 'DuplicatesFound'
+        $req = Add-FakeRequest -Type Approve -Payload (New-Approval 'rep')
+        Invoke-Run
+        (Get-FakeResult $req).status | Should -Be 'Done'
+        (Get-FakeState 'rep').state | Should -Be 'Remediated'
+    }
+
+    It 'E17: setup waits for the engine lock and never rewrites an existing status' {
+        InModuleScope ExLic.Engine {
+            Save-ExLicStatus @{ paused = $true; pauseReason = 'x'; counters = @{ prevented = 0; remediated = 0 } }
+            Mock Enter-ExLicLock { $false }
+            { Initialize-ExLicSettings -Json '{"groupId":"g"}' } | Should -Throw '*still active*'
+            Mock Enter-ExLicLock { $true }
+            Mock Save-ExLicStatus { }
+            Initialize-ExLicSettings -Json '{"groupId":"g"}' | Out-Null
+            Mock Invoke-ExLicGraph { throw 'x' }
+            (Test-ExLicHealth).storage | Should -Be 'ok'
+            Should -Invoke Save-ExLicStatus -Times 0
+        }
+    }
+
     It 'E13: another license source is found before the user is removed from the group' {
         $null = New-FakeUser -Id 'two'
         Add-FakeRequest -Type Queue -Payload @{ ids = @('two') } | Out-Null
@@ -966,6 +1037,45 @@ Describe 'Exchange adapters' {
 }
 
 Describe 'Decision functions' {
+    It 'E18: honours Retry-After and the lifetime of the token' {
+        InModuleScope ExLic.Engine {
+            $response = [System.Net.Http.HttpResponseMessage]::new(429)
+            Get-ExLicRetryDelay $response 2 | Should -Be 4
+            $response.Headers.RetryAfter = [System.Net.Http.Headers.RetryConditionHeaderValue]::new([timespan]::FromSeconds(17))
+            Get-ExLicRetryDelay $response 2 | Should -Be 17
+            $response.Headers.RetryAfter = [System.Net.Http.Headers.RetryConditionHeaderValue]::new([timespan]::FromHours(1))
+            Get-ExLicRetryDelay $response 2 | Should -Be 120
+            Get-ExLicRetryDelay $null 9 | Should -Be 60
+            Get-ExLicTokenExpiry @{ expires_on = '1798200000' } | Should -Be ([DateTimeOffset]::FromUnixTimeSeconds(1798200000).UtcDateTime)
+            (Get-ExLicTokenExpiry @{ }) | Should -BeGreaterThan ([datetime]::UtcNow.AddMinutes(40))
+        }
+    }
+
+    It 'E18: an audit row stored by a retried request is not an error' {
+        InModuleScope ExLic.Engine {
+            Mock Set-ExLicEntity { throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('conflict', [System.Net.Http.HttpResponseMessage]::new(409)) }
+            { Write-ExLicAudit -Action 'Probe' 4>$null } | Should -Not -Throw
+            Mock Set-ExLicEntity { throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('forbidden', [System.Net.Http.HttpResponseMessage]::new(403)) }
+            { Write-ExLicAudit -Action 'Probe' 4>$null } | Should -Throw
+        }
+    }
+
+    It 'D5: a license the tenant list does not contain is a failed check, not a missing one' {
+        InModuleScope ExLic.Engine {
+            Mock Get-ExLicSkus { [pscustomobject]@{ skuId = 'known'; servicePlans = @() } }
+            Mock Get-ExLicMailboxState { @{ hasMailbox = $false } }
+            Mock Get-ExLicDirectoryUser { [pscustomobject]@{ id = 'u'; userPrincipalName = 'u'; licenseAssignmentStates = @(@{ skuId = 'known'; state = 'Active' }, @{ skuId = 'gone'; state = 'Active' }, @{ skuId = 'old'; state = 'Disabled' }) } }
+            (Get-ExLicUserFacts -Id 'u').errors | Should -Be 'license: the tenant has no details for SKU gone'
+        }
+    }
+
+    It 'D5: setup and engine use the same list of mailbox plans' {
+        Import-Module (Join-Path $PSScriptRoot '..\scripts\ExLic.Deploy.psm1') -DisableNameChecking
+        $engine = InModuleScope ExLic.Engine { $script:MailboxPlanNames }
+        $deploy = InModuleScope ExLic.Deploy { $script:MailboxPlanNames }
+        $deploy | Should -Be $engine
+    }
+
     It 'treats Exchange "<message>" as not found, but propagates other failures' -ForEach @(
         @{ message = "The operation couldn't be performed because object 'x' couldn't be found on 'y'." }
         @{ message = '||No such request exists in the specified index.' }

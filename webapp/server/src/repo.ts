@@ -5,6 +5,10 @@ import { fromRow, toRow, type Row } from './rows.ts';
 export interface ListQuery {
   partitionKey: string;
   equals?: Record<string, string>;
+  /** The column has one of these values. */
+  anyOf?: { column: string; values: readonly string[] };
+  /** RowKey bounds: from is inclusive, before is exclusive. */
+  rowKeys?: { from?: string; before?: string };
   limit?: number;
 }
 
@@ -30,6 +34,19 @@ export interface StoredRequest {
 
 export const AUDIT_MONTHS = 12;
 export const AUDIT_CAP = 20000;
+
+/** Dates are UTC days (YYYY-MM-DD), both inclusive. */
+export interface AuditQuery {
+  limit?: number;
+  equals?: Record<string, string>;
+  anyOf?: ListQuery['anyOf'];
+  from?: string;
+  to?: string;
+}
+
+// The engine names audit rows by reverse time, so the newest comes first: 13 digits of 9999999999999 - ms.
+const auditKey = (ms: number) => String(9999999999999 - ms).padStart(13, '0');
+const DAY_MS = 86_400_000;
 
 // PowerShell can write a single element instead of an array, or [null] for an empty one.
 const list = <T>(value: unknown): T[] => (Array.isArray(value) ? value : value == null ? [] : [value]).filter((v) => v != null) as T[];
@@ -104,12 +121,16 @@ export function createRepo(store: TableStore, now: () => Date = () => new Date()
     },
 
     /** Newest first. Partitions are months and RowKeys are reverse time. */
-    async listAudit(options: { limit?: number; equals?: Record<string, string> } = {}): Promise<AuditEntry[]> {
-      const limit = options.limit ?? AUDIT_CAP;
-      const months = monthPartitions(now());
-      const query = (partitionKey: string, max: number) => store.list('audit', { partitionKey, equals: options.equals, limit: max });
+    async listAudit({ limit = AUDIT_CAP, equals, anyOf, from, to }: AuditQuery = {}): Promise<AuditEntry[]> {
+      const months = monthPartitions(now()).filter((m) => (!from || m >= from.slice(0, 7)) && (!to || m <= to.slice(0, 7)));
+      const rowKeys = {
+        ...(to && { from: auditKey(Date.parse(to) + DAY_MS - 1) }),
+        ...(from && { before: auditKey(Date.parse(from) - 1) }),
+      };
+      const query = (partitionKey: string, max: number) => store.list('audit', { partitionKey, equals, anyOf, rowKeys, limit: max });
       const rows: Row[] = [];
-      if (limit < 100) {
+      // One month at a time for a page or a full read, so no more than the limit is held; a short filtered list reads them together.
+      if (limit < 100 || limit > 1000) {
         for (const month of months) {
           rows.push(...(await query(month, limit - rows.length)));
           if (rows.length >= limit) break;

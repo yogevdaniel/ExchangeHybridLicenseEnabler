@@ -9,18 +9,23 @@ import { queryString, useDebounced, useQuery } from '../api.ts';
 import {
   EmptyState, ErrorState, LoadingBlock, Ltr, PageHeader, Pagination, ResultBadge, Section, TableScroll,
 } from '../components/common.tsx';
+import { dictionaries } from '../i18n/core.ts';
 import { useI18n } from '../prefs.tsx';
 import { RouterLink, useLocation } from '../router.tsx';
 
 const RESULTS = ['Success', 'Failed', 'Denied', 'Skipped'];
 const PAGE_SIZE = 25;
+const ACTIONS = Object.keys((dictionaries.en as { audit: Record<string, string> }).audit);
+/** Recent entries load quickly; clearing the date searches everything the app shows. */
+const DEFAULT_DAYS = 30;
+const defaultFrom = () => new Date(Date.now() - DEFAULT_DAYS * 86_400_000).toISOString().slice(0, 10);
 
 export default function ActivityPageView() {
   const { params } = useLocation();
   const { t } = useI18n();
   const initial = () => ({
     search: params.get('search') ?? '', action: params.get('action') ?? '', actor: params.get('actor') ?? '',
-    result: params.get('result') ?? '', from: params.get('from') ?? '', to: params.get('to') ?? '',
+    result: params.get('result') ?? '', from: params.get('from') ?? defaultFrom(), to: params.get('to') ?? '',
   });
   const [filters, setFilters] = useState(initial);
   const [page, setPage] = useState(1);
@@ -44,7 +49,7 @@ export default function ActivityPageView() {
             <Dropdown value={filters.action ? action(filters.action) : t('activity.allActions')} selectedOptions={[filters.action]}
               onOptionSelect={(_, d) => set('action', d.optionValue ?? '')}>
               <Option value="">{t('activity.allActions')}</Option>
-              {(data?.actions ?? []).map((a) => <Option key={a} value={a}>{action(a)}</Option>)}
+              {ACTIONS.map((a) => <Option key={a} value={a}>{action(a)}</Option>)}
             </Dropdown>
           </Field>
           <Field label={t('activity.actor')}>
@@ -67,6 +72,7 @@ export default function ActivityPageView() {
             {t('activity.clear')}
           </Button>
         </div>
+        <p className="small muted">{t('activity.scope')}</p>
       </Section>
       <Section>
         {error && <ErrorState error={error} onRetry={reload} />}

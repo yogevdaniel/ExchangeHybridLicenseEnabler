@@ -131,6 +131,8 @@
     "NeedsReview": "{0} user(s) are waiting for review.",
     "AddedOutside": "{0} user(s) were added to the group outside this application.",
     "UserErrors": "{0} users could not be processed in the last run.",
+    "DuplicatesFound": "{0} duplicate mailbox(es) were found. An Admin can decide in the review queue.",
+    "Unchecked": "The last run ended before {0} group member(s) were checked. The next run starts with them.",
     "RunFailed": "The last engine run failed: {0}"
   },
   "audit": {
@@ -163,6 +165,7 @@
     "DeletionApproved": "Deletion approved",
     "BlockCleared": "Block cleared",
     "MailboxKept": "Mailbox kept",
+    "ReturnedToReview": "Returned to review",
     "SettingsChanged": "Settings changed",
     "DeploymentInitialized": "Deployment initialized",
     "DeploymentUpdated": "Deployment updated",
@@ -173,6 +176,7 @@
     "RequestRecheck": "Recheck request",
     "RequestApprove": "Approval request",
     "RequestReject": "Keep mailbox request",
+    "RequestReopen": "Return to review request",
     "RequestSettings": "Settings request",
     "RequestResume": "Resume request"
   },
@@ -226,6 +230,7 @@
     "recheck": "Recheck",
     "approve": "Approve deletion",
     "reject": "Keep mailbox",
+    "reopen": "Return to review",
     "settings": "Save settings",
     "completeSetup": "Finish First Setup",
     "resume": "Resume additions",
@@ -244,6 +249,7 @@
     "invalidInput": "The request is invalid.",
     "invalidSettings": "Some settings are invalid.",
     "upnMismatch": "The typed user principal name doesn't match.",
+    "notKept": "The mailbox is no longer marked as kept.",
     "notInReview": "The user is no longer waiting for review.",
     "notFound": "Not found.",
     "rateLimited": "Too many requests. Wait a moment and try again.",
@@ -346,6 +352,7 @@
     "noReasons": "No open issues.",
     "evidence": "Evidence",
     "timeline": "Timeline",
+    "reopen": "Return to review",
     "noTimeline": "No activity recorded.",
     "goReview": "Review this user"
   },
@@ -508,6 +515,7 @@
     "expand": "Show details",
     "collapse": "Hide details",
     "empty": "No activity matches",
+    "scope": "Shows the last 30 days unless you change the dates, and up to 12 months back. Older entries stay in storage.",
     "truncated": "Only the most recent entries are searched.",
     "tableLabel": "Activity table"
   },

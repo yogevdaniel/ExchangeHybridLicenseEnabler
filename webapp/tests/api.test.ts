@@ -232,6 +232,54 @@ describe('settings', () => {
   });
 });
 
+describe('review of duplicates and kept mailboxes', () => {
+  const save = (state: string, extra = {}) => store.upsert('users', toRow('user', USER_ID, {
+    id: USER_ID, upn: 'user1@contoso.com', displayName: 'User One', state, source: 'App', reasons: [], ...extra,
+  }));
+
+  it('offers a reported duplicate for review until it is approved', async () => {
+    save('Duplicate');
+    expect((await call('GET', '/api/review', 'Reader')).body.items).toHaveLength(1);
+    expect((await call('POST', `/api/review/${USER_ID}/reject`, 'Admin', { note: '' })).status).toBe(202);
+    save('Duplicate', { approvedBy: 'admin@contoso.com' });
+    expect((await call('GET', '/api/review', 'Reader')).body.items).toHaveLength(0);
+    expect((await call('POST', `/api/review/${USER_ID}/reject`, 'Admin', { note: '' })).status).toBe(409);
+  });
+
+  it('lets only an Admin return a kept mailbox to review', async () => {
+    save('Kept');
+    expect((await call('POST', `/api/review/${USER_ID}/reopen`, 'Operator', {})).status).toBe(403);
+    expect((await call('POST', `/api/review/${USER_ID}/reopen`, 'Admin', {})).status).toBe(202);
+    expect((await requests())[0].data).toMatchObject({ type: 'Reopen', payload: { id: USER_ID } });
+    save('Protected');
+    expect((await call('POST', `/api/review/${USER_ID}/reopen`, 'Admin', {})).status).toBe(409);
+  });
+});
+
+describe('activity', () => {
+  const day = (offset: number) => new Date(Date.now() - offset * 86_400_000);
+  const audit = (at: Date, action: string) => store.upsert('audit', {
+    partitionKey: at.toISOString().slice(0, 7), rowKey: `${String(9999999999999 - at.getTime()).padStart(13, '0')}-${action}`,
+    timeUtc: at.toISOString(), actor: 'engine', actorType: 'engine', action, targetId: '', targetUpn: '', result: 'Success', details: '', before: '', after: '', runId: '',
+  });
+
+  it('reads only the requested days and actions', async () => {
+    const midnight = new Date(`${day(3).toISOString().slice(0, 10)}T00:00:00.000Z`);
+    audit(day(1), 'Queued');
+    audit(midnight, 'Remediated');
+    audit(new Date(midnight.getTime() - 1), 'Queued');
+    audit(day(40), 'MailboxKept');
+    const only = midnight.toISOString().slice(0, 10);
+    const names = async (q: string) => (await call('GET', `/api/activity?${q}`, 'Reader')).body.items.map((e: { action: string }) => e.action);
+    expect(await names('')).toEqual(['Queued', 'Remediated', 'Queued', 'MailboxKept']);
+    expect(await names(`from=${only}`)).toEqual(['Queued', 'Remediated']);
+    expect(await names(`from=${only}&to=${only}`)).toEqual(['Remediated']);
+    expect(await names('action=MailboxKept')).toEqual(['MailboxKept']);
+    expect((await call('GET', '/api/activity?from=2026-13-45', 'Reader')).status).toBe(400);
+    expect((await call('GET', '/api/reports', 'Reader')).body.remediations.map((e: { action: string }) => e.action)).toEqual(['Remediated', 'MailboxKept']);
+  });
+});
+
 describe('public endpoints', () => {
   it('reports degraded health when storage fails', async () => {
     expect((await call('GET', '/api/health')).body).toEqual({ status: 'ok', storage: true, version: 'test' });

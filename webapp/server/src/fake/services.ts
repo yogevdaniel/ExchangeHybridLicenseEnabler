@@ -111,7 +111,7 @@ export function createFakeJobs(store: MemoryTableStore, delayMs = 4000): Jobs {
       }
       case 'Approve': {
         const user = await repo.getUser(String(p.id));
-        if (!user || user.state !== 'NeedsReview') throw new Error('The user is not waiting for review.');
+        if (!user || !['NeedsReview', 'Duplicate'].includes(user.state)) throw new Error('The user is not waiting for review.');
         if (user.evidence?.holds.length) throw new Error(`Deletion refused: A hold applies to the mailbox: ${user.evidence.holds.join(', ')}.`);
         user.approvedBy = actor;
         user.remediationStep = 'Delicensing';
@@ -120,8 +120,14 @@ export function createFakeJobs(store: MemoryTableStore, delayMs = 4000): Jobs {
       }
       case 'Reject': {
         const user = await repo.getUser(String(p.id));
-        if (!user || user.state !== 'NeedsReview') throw new Error('The user is not waiting for review.');
+        if (!user || !['NeedsReview', 'Duplicate'].includes(user.state)) throw new Error('The user is not waiting for review.');
         await save(user, 'Kept', 'MailboxKept', actor, p.note ?? '');
+        return { ok: true };
+      }
+      case 'Reopen': {
+        const user = await repo.getUser(String(p.id));
+        if (!user || user.state !== 'Kept') throw new Error('The mailbox is not marked as kept.');
+        await save(user, 'NeedsReview', 'ReturnedToReview', actor);
         return { ok: true };
       }
       case 'Settings': {

@@ -27,7 +27,11 @@ type Locals = { user: User };
 const GROUP_MEMBER_CAP = 1000;
 const SORT_KEYS = ['upn', 'displayName', 'state', 'updatedUtc', 'addedUtc', 'lastCheckedUtc'] as const;
 const REQUEST_TYPES = { dequeue: 'Dequeue', clearBlock: 'ClearBlock', recheck: 'Recheck' } as const;
-const REMEDIATION_ACTIONS = ['Remediated', 'RemediationStopped', 'RemediationError', 'DeletionApproved', 'ApprovalRefused', 'MailboxKept'];
+const REPORT_ROWS = 500;
+const REMEDIATION_ACTIONS = ['Remediated', 'RemediationStopped', 'RemediationError', 'DeletionApproved', 'ApprovalRefused', 'MailboxKept', 'ReturnedToReview'];
+
+/** As in the engine: a duplicate nobody approved yet can be decided in every mode. */
+const isReviewable = (u: UserRecord) => u.state === 'NeedsReview' || (u.state === 'Duplicate' && !u.approvedBy);
 
 export function requestRowKey(now: Date): string {
   return `${now.toISOString().replace(/\D/g, '').slice(0, 17)}-${randomBytes(4).toString('hex')}`;
@@ -166,7 +170,7 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
 
   api.get('/review', async (_req, res) => {
     const items = (await repo.listUsers())
-      .filter((u) => u.state === 'NeedsReview')
+      .filter(isReviewable)
       .sort((a, b) => String(b.updatedUtc ?? '').localeCompare(String(a.updatedUtc ?? '')));
     res.json({ items });
   });
@@ -225,7 +229,7 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
   async function reviewable(id: unknown): Promise<UserRecord> {
     const record = await repo.getUser(guid(id));
     if (!record) throw new HttpError(404, 'notFound', 'User not found');
-    if (record.state !== 'NeedsReview') throw new HttpError(409, 'notInReview', 'The user is not waiting for review');
+    if (!isReviewable(record)) throw new HttpError(409, 'notInReview', 'The user is not waiting for review');
     return record;
   }
 
@@ -253,6 +257,13 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
     await submit(res, 'Reject', { id: record.id, note });
   });
 
+  api.post('/review/:id/reopen', requireRole('Admin'), async (req, res) => {
+    const record = await repo.getUser(guid(req.params.id));
+    if (!record) throw new HttpError(404, 'notFound', 'User not found');
+    if (record.state !== 'Kept') throw new HttpError(409, 'notKept', 'The mailbox is not marked as kept');
+    await submit(res, 'Reopen', { id: record.id });
+  });
+
   api.post('/run', requireRole('Operator'), async (req, res) => {
     const action = oneOf(req.body?.action, RUN_ACTIONS, 'action');
     if (action === 'AddBatch' || action === 'Remediate') await requireSetup();
@@ -273,31 +284,31 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
     const action = query(req.query.action);
     const actor = query(req.query.actor).trim().toLowerCase();
     const result = query(req.query.result);
+    if (action && !/^\w{1,60}$/.test(action)) throw new HttpError(400, 'invalidInput', 'Invalid action');
+    if (result && !/^\w{1,30}$/.test(result)) throw new HttpError(400, 'invalidInput', 'Invalid result');
     const day = /^\d{4}-\d{2}-\d{2}$/;
     const from = query(req.query.from);
     const to = query(req.query.to);
-    if ((from && !day.test(from)) || (to && !day.test(to))) throw new HttpError(400, 'invalidInput', 'Dates must be YYYY-MM-DD');
+    const invalidDay = (v: string) => v && (!day.test(v) || Number.isNaN(Date.parse(v)));
+    if (invalidDay(from) || invalidDay(to)) throw new HttpError(400, 'invalidInput', 'Dates must be YYYY-MM-DD');
     const pageSize = intInRange(req.query.pageSize, 25, 1, 200);
     const page = intInRange(req.query.page, 1, 1, 100000);
 
-    const all = await repo.listAudit();
+    // The storage applies the exact filters; only text search needs the rows here.
+    const all = await repo.listAudit({ from, to, equals: { ...(action && { action }), ...(result && { result }) } });
     const items = all.filter((e) =>
-      (!action || e.action === action)
-      && (!result || e.result === result)
-      && (!actor || e.actor.toLowerCase().includes(actor))
-      && (!from || e.timeUtc.slice(0, 10) >= from)
-      && (!to || e.timeUtc.slice(0, 10) <= to)
+      (!actor || e.actor.toLowerCase().includes(actor))
       && (!search || [e.targetUpn, e.action, e.details, e.actor].some((v) => v.toLowerCase().includes(search))));
     res.json({
       items: items.slice((page - 1) * pageSize, page * pageSize),
       total: items.length, page, pageSize,
-      actions: [...new Set(all.map((e) => e.action))].sort(),
       truncated: all.length >= AUDIT_CAP,
     } satisfies ActivityPage);
   });
 
   api.get('/reports', async (_req, res) => {
-    const [metrics, users, audit] = await Promise.all([repo.listMetrics(), repo.listUsers(), repo.listAudit()]);
+    const [metrics, users, remediations] = await Promise.all([repo.listMetrics(), repo.listUsers(),
+      repo.listAudit({ limit: REPORT_ROWS, anyOf: { column: 'action', values: REMEDIATION_ACTIONS } })]);
     const reasonCounts = new Map<string, number>();
     for (const u of users) {
       if (u.state !== 'Blocked') continue;
@@ -306,7 +317,7 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
     res.json({
       metrics,
       blockReasons: [...reasonCounts].map(([code, count]) => ({ code, count })).sort((a, b) => b.count - a.count),
-      remediations: audit.filter((e) => REMEDIATION_ACTIONS.includes(e.action)).slice(0, 500),
+      remediations,
     } satisfies Reports);
   });
 

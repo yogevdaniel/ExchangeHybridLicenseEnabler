@@ -51,7 +51,10 @@ function Details({ user, timeline }: { user: UserRecord; timeline: AuditEntry[] 
         {['Queued', 'Blocked'].includes(user.state) && (
           <RoleButton role="Operator" onClick={() => action('dequeue')}>{t('users.dequeue')}</RoleButton>
         )}
-        {user.state === 'NeedsReview' && <RouterLink to="/review">{t('user.goReview')}</RouterLink>}
+        {user.state === 'Kept' && (
+          <RoleButton role="Admin" onClick={() => void submit('reopen', () => api.post(`/review/${user.id}/reopen`))}>{t('user.reopen')}</RoleButton>
+        )}
+        {(user.state === 'NeedsReview' || (user.state === 'Duplicate' && !user.approvedBy)) && <RouterLink to="/review">{t('user.goReview')}</RouterLink>}
       </div>
 
       <h3>{t('user.reasons')}</h3>

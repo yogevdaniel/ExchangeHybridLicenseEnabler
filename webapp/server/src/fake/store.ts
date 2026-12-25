@@ -16,9 +16,11 @@ export class MemoryTableStore implements TableStore {
     return row ? { ...row } : null;
   }
 
-  async list(table: string, { partitionKey, equals, limit }: ListQuery) {
+  async list(table: string, { partitionKey, equals, anyOf, rowKeys, limit }: ListQuery) {
     const rows = [...this.table(table).values()]
       .filter((r) => r.partitionKey === partitionKey && Object.entries(equals ?? {}).every(([k, v]) => r[k] === v))
+      .filter((r) => (!anyOf || anyOf.values.includes(String(r[anyOf.column])))
+        && (!rowKeys?.from || r.rowKey >= rowKeys.from) && (!rowKeys?.before || r.rowKey < rowKeys.before))
       .sort((a, b) => (a.rowKey < b.rowKey ? -1 : a.rowKey > b.rowKey ? 1 : 0))
       .map((r) => ({ ...r }));
     return limit ? rows.slice(0, limit) : rows;

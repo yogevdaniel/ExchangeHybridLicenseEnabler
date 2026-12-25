@@ -16,11 +16,13 @@ function toRowShape(entity: Record<string, unknown>): Row {
   return row as Row;
 }
 
-export function tableFilter({ partitionKey, equals }: ListQuery): string {
+export function tableFilter({ partitionKey, equals, anyOf, rowKeys }: ListQuery): string {
   // Column names come from code, never from user input.
-  return [['PartitionKey', partitionKey], ...Object.entries(equals ?? {})]
-    .map(([column, value]) => `${column} eq ${quote(value)}`)
-    .join(' and ');
+  const parts = [['PartitionKey', partitionKey], ...Object.entries(equals ?? {})].map(([column, value]) => `${column} eq ${quote(value)}`);
+  if (rowKeys?.from) parts.push(`RowKey ge ${quote(rowKeys.from)}`);
+  if (rowKeys?.before) parts.push(`RowKey lt ${quote(rowKeys.before)}`);
+  if (anyOf) parts.push(`(${anyOf.values.map((v) => `${anyOf.column} eq ${quote(v)}`).join(' or ')})`);
+  return parts.join(' and ');
 }
 
 export function createTableStore(account: string, credential: TokenCredential): TableStore {
