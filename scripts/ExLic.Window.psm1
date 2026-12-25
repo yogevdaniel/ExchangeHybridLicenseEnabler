@@ -7,6 +7,8 @@ $script:Worker = {
     param($Options, $ScriptRoot)
     $ErrorActionPreference = 'Stop'
     Set-Location -LiteralPath $Options.WorkingFolder
+    # Modules that ExLic.Deploy loads for itself are not visible here.
+    Import-Module (Join-Path $ScriptRoot 'ExLic.Setup.psm1') -DisableNameChecking
     if (-not (Get-Module ExLic.Deploy)) { Import-Module (Join-Path $ScriptRoot 'ExLic.Deploy.psm1') -DisableNameChecking }
     $failure = ''
     try { Invoke-ExLicDeployment -Options $Options } catch { $failure = $_.Exception.Message }
