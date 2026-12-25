@@ -27,6 +27,7 @@ const app = createApp({
   directory: createDirectory(credential),
   authConfig: { tenantId, clientId, scope: `api://${clientId}/${SCOPE_NAME}` },
   version: __APP_VERSION__,
+  alertsConfigured: process.env.ALERTS_CONFIGURED === 'true',
   publicDir: path.join(__dirname, 'public'),
 });
 

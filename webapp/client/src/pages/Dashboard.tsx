@@ -40,6 +40,22 @@ export default function DashboardPage() {
     <>
       {header}
       {error && <ErrorState error={error} onRetry={reload} />}
+      {data.stale && (
+        <MessageBar intent="warning" layout="multiline">
+          <MessageBarBody>
+            <MessageBarTitle>{t('dashboard.staleTitle')}</MessageBarTitle>
+            {data.lastRunUtc ? t('dashboard.staleBody', { date: dateTime(data.lastRunUtc) }) : t('dashboard.neverRan')}
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {!data.alertsConfigured && (
+        <MessageBar intent="info" layout="multiline">
+          <MessageBarBody>
+            <MessageBarTitle>{t('dashboard.noAlertsConfiguredTitle')}</MessageBarTitle>
+            {t('dashboard.noAlertsConfiguredBody')}
+          </MessageBarBody>
+        </MessageBar>
+      )}
       {data.paused && (
         <MessageBar intent="error" layout="multiline">
           <MessageBarBody>

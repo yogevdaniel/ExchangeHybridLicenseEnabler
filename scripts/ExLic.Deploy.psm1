@@ -51,20 +51,24 @@ function Confirm-ExLicStep {
 
 function Read-ExLicValue {
     <# Value from the parameter file, else prompt with default. Validates every input. #>
-    param([string]$Name, [string]$Prompt, $Default, [scriptblock]$Validate, [string]$ErrorText = 'Invalid value.')
+    param([string]$Name, [string]$Prompt, $Default, [scriptblock]$Validate, [string]$ErrorText = 'Invalid value.', [switch]$Optional)
     $fromFile = $script:Run.Params[$Name]
     if ($null -ne $fromFile -and "$fromFile" -ne '') {
         if ($Validate -and -not (& $Validate "$fromFile")) { throw "Parameter '$Name': $ErrorText" }
         return $fromFile
     }
     if (Test-ExLicUnattended) {
-        if ($null -eq $Default -or "$Default" -eq '') { throw "Parameter '$Name' is required for unattended runs." }
+        if ($null -eq $Default -or "$Default" -eq '') {
+            if ($Optional) { return '' }
+            throw "Parameter '$Name' is required for unattended runs."
+        }
         return $Default
     }
     while ($true) {
         $suffix = if ($null -ne $Default -and "$Default" -ne '') { " [$Default]" } else { '' }
         $value = Read-Host "$Prompt$suffix"
         if (-not $value) { $value = "$Default" }
+        if (-not $value -and $Optional) { return '' }
         if ($value -and (-not $Validate -or (& $Validate $value))) { return $value }
         Write-ExLicLog $ErrorText Warn
     }
@@ -391,7 +395,10 @@ function Read-ExLicAnswers {
     $a.batchSize = [int](Read-ExLicValue -Name 'batchSize' -Prompt 'Users per batch' -Default (& $pick 'batchSize' 10) -Validate { param($v) & $int $v 1 1000 })
     $a.maxPerDay = [int](Read-ExLicValue -Name 'maxPerDay' -Prompt 'Maximum additions per day' -Default (& $pick 'maxPerDay' 50) -Validate { param($v) & $int $v 1 10000 })
     $a.monitorIntervalMinutes = [int](Read-ExLicValue -Name 'monitorIntervalMinutes' -Prompt 'Engine run interval in minutes (15, 30 or 60)' -Default (& $pick 'monitorIntervalMinutes' 30) -Validate { param($v) $v -in '15', '30', '60' })
-    $a.mode = Read-ExLicValue -Name 'mode' -Prompt 'Remediation mode (Auto, ApprovalRequired, ReportOnly)' -Default (& $pick 'mode' 'Auto') -Validate { param($v) $v -cin 'Auto', 'ApprovalRequired', 'ReportOnly' }
+    $a.mode = Read-ExLicValue -Name 'mode' -Prompt 'Remediation mode (Auto, ApprovalRequired, ReportOnly)' -Default (& $pick 'mode' 'ApprovalRequired') -Validate { param($v) $v -cin 'Auto', 'ApprovalRequired', 'ReportOnly' }
+    $email = Read-ExLicValue -Name 'alertEmail' -Prompt "Email address for alerts (Enter to skip, 'none' to turn off)" -Default (& $pick 'alertEmail' '') -Optional `
+        -Validate { param($v) $v -eq 'none' -or $v -match '^[^@\s]+@[^@\s]+$' } -ErrorText "Enter an email address or 'none'."
+    $a.alertEmail = if ($email -eq 'none') { '' } else { $email }
     $a.observationHours = [int](Read-ExLicValue -Name 'observationHours' -Prompt 'Observation window for new users (hours)' -Default (& $pick 'observationHours' 72) -Validate { param($v) & $int $v 1 720 })
     $a.circuitBreakerThreshold = [int](Read-ExLicValue -Name 'circuitBreakerThreshold' -Prompt 'Circuit breaker: pause when more than N new cloud mailboxes appear within 24 hours' -Default (& $pick 'circuitBreakerThreshold' 3) -Validate { param($v) & $int $v 0 1000 })
     $a.appServiceSku = Read-ExLicValue -Name 'appServiceSku' -Prompt 'App Service plan SKU (B1, B2, S1, P0v3)' -Default (& $pick 'appServiceSku' 'B1') -Validate { param($v) $v -cin 'B1', 'B2', 'S1', 'P0v3' }
@@ -704,6 +711,13 @@ function Invoke-ExLicExchangeSetup {
 
 #region Azure resources
 
+function Get-ExLicAlertResources {
+    <# The optional Azure Monitor resources from infra/main.bicep. #>
+    param([string]$Prefix)
+    foreach ($rule in 'job-failed', 'no-successful-run', 'breaker-tripped', 'reviews-waiting') { , @("Microsoft.Insights/scheduledQueryRules/$Prefix-$rule", '2023-12-01') }
+    , @("Microsoft.Insights/actionGroups/$Prefix-alerts", '2023-01-01')
+}
+
 function Get-ExLicTemplate {
     $bicep = Get-Command bicep -ErrorAction SilentlyContinue
     if ($bicep) {
@@ -928,7 +942,7 @@ function Invoke-ExLicDeployment {
             if ($answers.groupMembersToLicense) { Write-ExLicLog "Stop unless approved: $($answers.groupMembersToLicense) member(s) of $($answers.managedGroupName) would be licensed without preflight" WhatIf }
             Write-ExLicLog "Create or update app registration ExLic-$($answers.namePrefix)-web, administrative unit, Exchange role group, runbook, schedules and web app" WhatIf
             if ($answers.resourceGroupExists) {
-                $preview = @{ namePrefix = $answers.namePrefix; webClientId = '00000000-0000-0000-0000-000000000000'; organization = 'example.onmicrosoft.com'; groupId = '00000000-0000-0000-0000-000000000000'; appServiceSku = $answers.appServiceSku; location = $answers.location }
+                $preview = @{ namePrefix = $answers.namePrefix; webClientId = '00000000-0000-0000-0000-000000000000'; organization = 'example.onmicrosoft.com'; groupId = '00000000-0000-0000-0000-000000000000'; appServiceSku = $answers.appServiceSku; location = $answers.location; alertEmail = [string]$answers.alertEmail; monitorIntervalMinutes = [int]$answers.monitorIntervalMinutes }
                 Invoke-ExLicTemplate -Answers $answers -Parameters $preview -Preview
             } else { Write-ExLicLog "Create resource group $($answers.resourceGroup) and deploy infra/main.bicep" WhatIf }
             return
@@ -971,6 +985,13 @@ function Invoke-ExLicDeployment {
         $outputs = Invoke-ExLicTemplate -Answers $answers -Parameters @{
             namePrefix = $answers.namePrefix; location = $answers.location; webClientId = $webClientId
             organization = $initialDomain; groupId = $groupId; appServiceSku = $answers.appServiceSku
+            alertEmail = [string]$answers.alertEmail; monitorIntervalMinutes = [int]$answers.monitorIntervalMinutes
+        }
+        if (-not $answers.alertEmail) {
+            # Incremental deployment keeps alerts created earlier, so remove them when they are turned off.
+            foreach ($item in Get-ExLicAlertResources $answers.namePrefix) {
+                $null = Invoke-ExLicArm -Method DELETE -Path "$rgPath/providers/$($item[0])?api-version=$($item[1])" -AllowNotFound
+            }
         }
         $automationId = "$subScope/resourceGroups/$($answers.resourceGroup)/providers/Microsoft.Automation/automationAccounts/$($outputs.automationAccountName)"
         $manifest.subscriptionId = $answers.subscriptionId
@@ -1168,7 +1189,7 @@ function Invoke-ExLicRemoval {
                 & $step "role assignment $($ra.name)" { Invoke-ExLicArm -Method DELETE -Path "$($ra.id)?api-version=2022-04-01" }
             }
         }
-        $resources = @(
+        $resources = @(Get-ExLicAlertResources $prefix) + @(
             @("Microsoft.Web/sites/$($r.webAppName)", '2024-04-01'),
             @("Microsoft.Web/serverfarms/$prefix-plan", '2024-04-01'),
             @("Microsoft.Automation/automationAccounts/$($r.automationAccountName)", '2023-11-01'),

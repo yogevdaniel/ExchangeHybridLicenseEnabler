@@ -2,7 +2,7 @@ import type { Settings } from './types.ts';
 
 // Mirrors Get-ExLicDefaultSettings and Test-ExLicSettings in the engine.
 export const DEFAULT_SETTINGS: Settings = {
-  mode: 'Auto',
+  mode: 'ApprovalRequired',
   groupId: '',
   groupName: '',
   skuId: '',

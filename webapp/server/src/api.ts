@@ -18,6 +18,7 @@ export interface ApiDeps {
   jobs: Jobs;
   directory: Directory;
   now: () => Date;
+  alertsConfigured: boolean;
 }
 
 type User = Principal & { role: Role };
@@ -39,7 +40,7 @@ function requireRole(role: Role) {
     next(atLeast(user(res).role, role) ? undefined : new HttpError(403, 'forbidden', `Requires the ${role} role`));
 }
 
-export function createApiRouter({ verifyToken, repo, jobs, directory, now }: ApiDeps): Router {
+export function createApiRouter({ verifyToken, repo, jobs, directory, now, alertsConfigured }: ApiDeps): Router {
   const api = Router();
 
   api.use(async (req, res, next) => {
@@ -124,6 +125,8 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now }: Api
       lastRunAction: status.lastRunAction,
       lastRunResult: status.lastRunResult,
       nextRunUtc: status.nextRunUtc,
+      stale: !(now().getTime() - Date.parse(status.lastRunUtc ?? '') <= 3 * settings.monitorIntervalMinutes * 60_000),
+      alertsConfigured,
       mode: settings.mode,
       recent,
     } satisfies Dashboard);

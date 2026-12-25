@@ -14,6 +14,8 @@ export interface AppDeps {
   /** Public settings the SPA needs before signing in. */
   authConfig: Record<string, unknown>;
   version: string;
+  /** Whether deployment created email alerts. */
+  alertsConfigured?: boolean;
   publicDir?: string;
   /** Development only: serves the client instead of publicDir. */
   frontend?: RequestHandler;
@@ -53,7 +55,7 @@ export function createApp(deps: AppDeps) {
   });
 
   app.use('/api', createApiRouter({
-    verifyToken: deps.verifyToken, jobs: deps.jobs, directory: deps.directory, repo, now,
+    verifyToken: deps.verifyToken, jobs: deps.jobs, directory: deps.directory, repo, now, alertsConfigured: deps.alertsConfigured ?? true,
   }));
 
   if (deps.frontend) {

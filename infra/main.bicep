@@ -21,11 +21,34 @@ param appServiceSku string = 'B1'
 
 param exchangeModuleVersion string = '3.9.2'
 
+@description('Optional email address for Azure Monitor alerts. Empty creates no action group or alert rules.')
+param alertEmail string = ''
+
+@description('Minutes between scheduled engine runs; sets the window of the missing-run alert.')
+@allowed([15, 30, 60])
+param monitorIntervalMinutes int = 30
+
 var tags = { 'exlic-deployment': namePrefix }
 var suffix = uniqueString(resourceGroup().id, namePrefix)
 var storageName = take('${take(replace(namePrefix, '-', ''), 9)}st${suffix}', 24)
 var runbookName = 'Invoke-ExLicEngine'
 var tableNames = ['config', 'users', 'requests', 'audit', 'metrics', 'locks']
+var alertsEnabled = !empty(alertEmail)
+
+// The engine writes STATUS and AUDIT lines to its job streams; Automation diagnostics send them to Log Analytics.
+var engineLogs = 'AzureDiagnostics | where ResourceProvider == "MICROSOFT.AUTOMATION" and RunbookName_s == "${runbookName}"'
+var statusLines = '${engineLogs} | where Category == "JobStreams" and ResultDescription startswith "STATUS " | extend s = parse_json(substring(ResultDescription, 7))'
+var alertRules = [
+  { name: 'job-failed', text: 'An engine job failed.', severity: 2, window: 'PT1H', operator: 'GreaterThan', threshold: 0
+    query: '${engineLogs} | where Category == "JobLogs" and ResultType in ("Failed", "Suspended") | summarize found = count()' }
+  { name: 'no-successful-run', text: 'The engine has not completed a run recently.', severity: 2, operator: 'LessThan', threshold: 1
+    window: monitorIntervalMinutes == 15 ? 'PT1H' : monitorIntervalMinutes == 30 ? 'PT2H' : 'PT3H'
+    query: '${engineLogs} | where Category == "JobLogs" and ResultType == "Completed" | summarize found = count()' }
+  { name: 'breaker-tripped', text: 'The circuit breaker paused additions and automatic deletions.', severity: 1, window: 'PT1H', operator: 'GreaterThan', threshold: 0
+    query: '${statusLines} | where tobool(s.paused) | summarize found = count()' }
+  { name: 'reviews-waiting', text: 'Users are waiting for an Admin review.', severity: 3, window: 'PT1H', operator: 'GreaterThan', threshold: 0
+    query: '${statusLines} | where toint(s.needsReview) > 0 | summarize found = count()' }
+]
 
 var roles = {
   tableContributor: '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
@@ -201,6 +224,7 @@ resource web 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'STORAGE_ACCOUNT', value: storage.name }
         { name: 'AUTOMATION_ACCOUNT_ID', value: automation.id }
         { name: 'RUNBOOK_NAME', value: runbookName }
+        { name: 'ALERTS_CONFIGURED', value: alertsEnabled ? 'true' : 'false' }
         { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: insights.properties.ConnectionString }
         { name: 'ApplicationInsightsAgent_EXTENSION_VERSION', value: '~3' }
         { name: 'SCM_DO_BUILD_DURING_DEPLOYMENT', value: 'false' }
@@ -246,6 +270,48 @@ resource webDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-previe
     ]
   }
 }
+
+resource actionGroup 'Microsoft.Insights/actionGroups@2023-01-01' = if (alertsEnabled) {
+  name: '${namePrefix}-alerts'
+  location: 'global'
+  tags: tags
+  properties: {
+    groupShortName: 'ExLic'
+    enabled: true
+    emailReceivers: [{ name: 'admin', emailAddress: alertEmail, useCommonAlertSchema: true }]
+  }
+}
+
+resource alerts 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = [for rule in alertRules: if (alertsEnabled) {
+  name: '${namePrefix}-${rule.name}'
+  location: location
+  tags: tags
+  kind: 'LogAlert'
+  properties: {
+    description: rule.text
+    severity: rule.severity
+    enabled: true
+    evaluationFrequency: 'PT15M'
+    windowSize: rule.window
+    scopes: [workspace.id]
+    // The log tables only appear with the first engine job.
+    skipQueryValidation: true
+    autoMitigate: true
+    criteria: {
+      allOf: [
+        {
+          query: rule.query
+          timeAggregation: 'Total'
+          metricMeasureColumn: 'found'
+          operator: rule.operator
+          threshold: rule.threshold
+          failingPeriods: { numberOfEvaluationPeriods: 1, minFailingPeriodsToAlert: 1 }
+        }
+      ]
+    }
+    actions: { actionGroups: [actionGroup.id] }
+  }
+}]
 
 resource engineTables 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: storage

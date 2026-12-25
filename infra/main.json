@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "18206915054295279137"
+      "templateHash": "6639131926448160335"
     }
   },
   "parameters": {
@@ -52,6 +52,25 @@
     "exchangeModuleVersion": {
       "type": "string",
       "defaultValue": "3.9.2"
+    },
+    "alertEmail": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional email address for Azure Monitor alerts. Empty creates no action group or alert rules."
+      }
+    },
+    "monitorIntervalMinutes": {
+      "type": "int",
+      "defaultValue": 30,
+      "allowedValues": [
+        15,
+        30,
+        60
+      ],
+      "metadata": {
+        "description": "Minutes between scheduled engine runs; sets the window of the missing-run alert."
+      }
     }
   },
   "variables": {
@@ -68,6 +87,47 @@
       "audit",
       "metrics",
       "locks"
+    ],
+    "alertsEnabled": "[not(empty(parameters('alertEmail')))]",
+    "engineLogs": "[format('AzureDiagnostics | where ResourceProvider == \"MICROSOFT.AUTOMATION\" and RunbookName_s == \"{0}\"', variables('runbookName'))]",
+    "statusLines": "[format('{0} | where Category == \"JobStreams\" and ResultDescription startswith \"STATUS \" | extend s = parse_json(substring(ResultDescription, 7))', variables('engineLogs'))]",
+    "alertRules": [
+      {
+        "name": "job-failed",
+        "text": "An engine job failed.",
+        "severity": 2,
+        "window": "PT1H",
+        "operator": "GreaterThan",
+        "threshold": 0,
+        "query": "[format('{0} | where Category == \"JobLogs\" and ResultType in (\"Failed\", \"Suspended\") | summarize found = count()', variables('engineLogs'))]"
+      },
+      {
+        "name": "no-successful-run",
+        "text": "The engine has not completed a run recently.",
+        "severity": 2,
+        "operator": "LessThan",
+        "threshold": 1,
+        "window": "[if(equals(parameters('monitorIntervalMinutes'), 15), 'PT1H', if(equals(parameters('monitorIntervalMinutes'), 30), 'PT2H', 'PT3H'))]",
+        "query": "[format('{0} | where Category == \"JobLogs\" and ResultType == \"Completed\" | summarize found = count()', variables('engineLogs'))]"
+      },
+      {
+        "name": "breaker-tripped",
+        "text": "The circuit breaker paused additions and automatic deletions.",
+        "severity": 1,
+        "window": "PT1H",
+        "operator": "GreaterThan",
+        "threshold": 0,
+        "query": "[format('{0} | where tobool(s.paused) | summarize found = count()', variables('statusLines'))]"
+      },
+      {
+        "name": "reviews-waiting",
+        "text": "Users are waiting for an Admin review.",
+        "severity": 3,
+        "window": "PT1H",
+        "operator": "GreaterThan",
+        "threshold": 0,
+        "query": "[format('{0} | where toint(s.needsReview) > 0 | summarize found = count()', variables('statusLines'))]"
+      }
     ],
     "roles": {
       "tableContributor": "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
@@ -335,6 +395,10 @@
               "value": "[variables('runbookName')]"
             },
             {
+              "name": "ALERTS_CONFIGURED",
+              "value": "[if(variables('alertsEnabled'), 'true', 'false')]"
+            },
+            {
               "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
               "value": "[reference(resourceId('Microsoft.Insights/components', format('{0}-ai', parameters('namePrefix'))), '2020-02-02').ConnectionString]"
             },
@@ -429,6 +493,74 @@
       },
       "dependsOn": [
         "[resourceId('Microsoft.Web/sites', format('{0}-web-{1}', parameters('namePrefix'), take(variables('suffix'), 6)))]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', format('{0}-law', parameters('namePrefix')))]"
+      ]
+    },
+    {
+      "condition": "[variables('alertsEnabled')]",
+      "type": "Microsoft.Insights/actionGroups",
+      "apiVersion": "2023-01-01",
+      "name": "[format('{0}-alerts', parameters('namePrefix'))]",
+      "location": "global",
+      "tags": "[variables('tags')]",
+      "properties": {
+        "groupShortName": "ExLic",
+        "enabled": true,
+        "emailReceivers": [
+          {
+            "name": "admin",
+            "emailAddress": "[parameters('alertEmail')]",
+            "useCommonAlertSchema": true
+          }
+        ]
+      }
+    },
+    {
+      "copy": {
+        "name": "alerts",
+        "count": "[length(variables('alertRules'))]"
+      },
+      "condition": "[variables('alertsEnabled')]",
+      "type": "Microsoft.Insights/scheduledQueryRules",
+      "apiVersion": "2023-12-01",
+      "name": "[format('{0}-{1}', parameters('namePrefix'), variables('alertRules')[copyIndex()].name)]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "kind": "LogAlert",
+      "properties": {
+        "description": "[variables('alertRules')[copyIndex()].text]",
+        "severity": "[variables('alertRules')[copyIndex()].severity]",
+        "enabled": true,
+        "evaluationFrequency": "PT15M",
+        "windowSize": "[variables('alertRules')[copyIndex()].window]",
+        "scopes": [
+          "[resourceId('Microsoft.OperationalInsights/workspaces', format('{0}-law', parameters('namePrefix')))]"
+        ],
+        "skipQueryValidation": true,
+        "autoMitigate": true,
+        "criteria": {
+          "allOf": [
+            {
+              "query": "[variables('alertRules')[copyIndex()].query]",
+              "timeAggregation": "Total",
+              "metricMeasureColumn": "found",
+              "operator": "[variables('alertRules')[copyIndex()].operator]",
+              "threshold": "[variables('alertRules')[copyIndex()].threshold]",
+              "failingPeriods": {
+                "numberOfEvaluationPeriods": 1,
+                "minFailingPeriodsToAlert": 1
+              }
+            }
+          ]
+        },
+        "actions": {
+          "actionGroups": [
+            "[resourceId('Microsoft.Insights/actionGroups', format('{0}-alerts', parameters('namePrefix')))]"
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Insights/actionGroups', format('{0}-alerts', parameters('namePrefix')))]",
         "[resourceId('Microsoft.OperationalInsights/workspaces', format('{0}-law', parameters('namePrefix')))]"
       ]
     },

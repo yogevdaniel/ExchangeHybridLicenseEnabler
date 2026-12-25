@@ -43,7 +43,7 @@ $script:SystemFolderPaths = @(
 
 function Get-ExLicDefaultSettings {
     [ordered]@{
-        mode                    = 'Auto'
+        mode                    = 'ApprovalRequired'
         groupId                 = $script:Ctx.ManagedGroupId
         groupName               = ''
         skuId                   = ''
@@ -1612,6 +1612,8 @@ function Update-ExLicStatus {
     $Status.lastRunResult = $Outcome
     $Status.nextRunUtc = $next.ToString('o')
     Save-ExLicStatus $Status
+    # Read by the Azure Monitor alerts through Log Analytics.
+    Write-Verbose "STATUS $([ordered]@{ paused = [bool]$Status.paused; needsReview = [int]$counts['NeedsReview']; result = $Outcome } | ConvertTo-Json -Compress)" -Verbose
     $day = $now.ToString('yyyy-MM-dd')
     $metrics = @{
         date = $day

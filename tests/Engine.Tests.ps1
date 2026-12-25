@@ -59,11 +59,12 @@ BeforeAll {
     function Get-FakeState { param($Id) InModuleScope ExLic.Engine -Parameters @{ i = $Id } { param($i) Get-ExLicUserState $i } }
     function Invoke-Run { param($Action = 'Scheduled') InModuleScope ExLic.Engine -Parameters @{ a = $Action } { param($a) Initialize-ExLicContext -StorageAccount 'fake' -ManagedGroupId $global:F.Group; Invoke-ExLicRun -Action $a } 4>$null | Out-Null }
     function Set-FakeSettings {
-        param([hashtable]$Overrides = @{})
-        InModuleScope ExLic.Engine -Parameters @{ o = $Overrides } {
-            param($o)
+        param([hashtable]$Overrides = @{}, [switch]$DefaultMode)
+        InModuleScope ExLic.Engine -Parameters @{ o = $Overrides; d = [bool]$DefaultMode } {
+            param($o, $d)
             $s = Get-ExLicDefaultSettings
             $s.groupId = $global:F.Group; $s.skuId = $global:F.SkuE5; $s.skuPartNumber = 'E5'; $s.webServicePrincipalId = 'websp'
+            if (-not $d) { $s.mode = 'Auto' }
             foreach ($k in $o.Keys) { $s[$k] = $o[$k] }
             Save-ExLicSettings $s
         }
@@ -141,6 +142,19 @@ Describe 'Engine scenarios' {
             [pscustomobject]@{ appRoleId = 'b4a1c2d3-3333-4c6e-9a01-5f2e8d7c6b03'; principalId = 'admins-group'; principalType = 'Group' }
         }
         Mock -ModuleName ExLic.Engine Get-ExLicDirectGroups { if ($UserId -eq 'member-oid') { 'admins-group' } }
+    }
+
+    It 'O1: a new installation waits for approval, and reports waiting reviews to Azure Monitor' {
+        Set-FakeSettings -DefaultMode
+        $null = New-FakeUser -Id 'fresh'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('fresh') } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'fresh'
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        $records = InModuleScope ExLic.Engine { Initialize-ExLicContext -StorageAccount 'fake' -ManagedGroupId $global:F.Group; Invoke-ExLicRun -Action Scheduled 4>&1 }
+        $global:F.Removed | Should -BeNullOrEmpty
+        (Get-FakeState 'fresh').state | Should -Be 'NeedsReview'
+        @($records | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] -and $_.Message -like 'STATUS *"needsReview":1*' }).Count | Should -Be 1
     }
 
     It 'S3: copies every audit event to the job stream that goes to Log Analytics' {

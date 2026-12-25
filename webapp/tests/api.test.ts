@@ -35,6 +35,7 @@ const app = () => createApp({
   directory: { searchUsers: async () => [], findByUpns: async () => [], searchGroups: async () => [], groupMembers: async () => ({ items: [], truncated: false }) },
   authConfig: { tenantId: 't', clientId: 'c', scope: 'api://c/access_as_user' },
   version: 'test',
+  alertsConfigured: false,
 });
 
 async function serve(target = app()) {
@@ -90,6 +91,16 @@ describe('authentication and roles', () => {
     expect((await call('POST', '/api/rollout/queue', 'Reader', { ids: [USER_ID] })).status).toBe(403);
     expect(await requests()).toHaveLength(0);
     expect(started).toHaveLength(0);
+  });
+});
+
+describe('dashboard warnings', () => {
+  it('flags an engine that stopped running and missing alerts', async () => {
+    store.upsert('config', toRow('config', 'status', { lastRunUtc: new Date(Date.now() - 2 * 3_600_000).toISOString() }));
+    const view = await call('GET', '/api/dashboard', 'Reader');
+    expect(view.body).toMatchObject({ stale: true, alertsConfigured: false });
+    store.upsert('config', toRow('config', 'status', { lastRunUtc: new Date().toISOString() }));
+    expect((await call('GET', '/api/dashboard', 'Reader')).body.stale).toBe(false);
   });
 });
 

@@ -65,7 +65,7 @@ PowerShell 7.4 on Azure Automation, Azure App Service (React, Fluent UI v9, Node
 
 11 of the 12 required scenarios were verified live in a lab. A healthy synced hybrid user could not be produced there (no Exchange schema), so that scenario is covered by automated tests only. Details and other untested paths are in [Test results](docs/TEST-RESULTS.md).
 
-Start in `ReportOnly` or `ApprovalRequired` mode, and read the [disclaimer](#disclaimer).
+The default mode is `ApprovalRequired`: nothing is deleted without an Admin's approval. Read the [disclaimer](#disclaimer).
 
 ## Requirements
 

@@ -155,6 +155,9 @@ export interface Dashboard {
   lastRunAction?: string;
   lastRunResult?: string;
   nextRunUtc?: string;
+  /** The engine missed several runs. */
+  stale: boolean;
+  alertsConfigured: boolean;
   mode: Mode;
   recent: AuditEntry[];
 }

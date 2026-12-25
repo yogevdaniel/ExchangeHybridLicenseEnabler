@@ -5,9 +5,11 @@
 1. **Rollout**: choose users (search, CSV with a `upn` column, or a source group), run preflight, queue the passing users.
 2. The engine adds them by schedule, up to the batch size and daily maximum.
 3. Watch the **Dashboard** and clear the **Review queue**.
-4. Start in `ApprovalRequired` or `ReportOnly` mode if you want to observe before automatic deletion.
+4. The default mode is `ApprovalRequired`: every deletion waits in the review queue. Choose `Auto` once you trust the results, or `ReportOnly` to only observe. The dashboard warns when the engine misses several runs.
 
 ## Alerts
+
+With an `alertEmail` in setup, Azure Monitor emails when an engine job fails, no run completes (within 1-3 hours, depending on the interval), the circuit breaker is tripped or users wait for review. Without it the dashboard shows "Alerts are not configured". Rerun setup with `'none'` (interactive) to turn them off.
 
 | Alert | Action |
 |-------|--------|
