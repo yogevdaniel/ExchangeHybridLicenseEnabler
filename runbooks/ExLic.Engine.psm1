@@ -601,14 +601,27 @@ function ConvertTo-ExLicMailbox {
     }
 }
 
+function Get-ExLicExchangeUser {
+    <# Looks the user up by the immutable Entra object ID, so a rename or a reused address never redirects a change. #>
+    param([Parameter(Mandatory)][string]$ObjectId)
+    $users = @(Invoke-ExLicExo { Get-User -Filter "ExternalDirectoryObjectId -eq '$($ObjectId.Replace("'", "''"))'" -ErrorAction Stop } | Where-Object { $_ })
+    if (-not $users.Count) { return $null }
+    if ($users.Count -gt 1) { throw "Exchange returned more than one object for $ObjectId." }
+    if ([string]$users[0].ExternalDirectoryObjectId -ne $ObjectId) { throw "Exchange returned an object with a different ExternalDirectoryObjectId than $ObjectId." }
+    $users[0]
+}
+
 function Get-ExLicMailboxState {
-    <# Normalized Exchange Online view of a user. #>
-    param([Parameter(Mandatory)][string]$Identity, [string]$ObjectId)
-    $user = Invoke-ExLicExo { Get-User -Identity $Identity -ErrorAction Stop }
-    $recipient = Invoke-ExLicExo { Get-Recipient -Identity $Identity -ErrorAction Stop }
+    <# Normalized Exchange Online view of a user. identity is the Exchange GUID of the directory object. #>
+    param([Parameter(Mandatory)][string]$ObjectId)
+    $user = Get-ExLicExchangeUser $ObjectId
+    $identity = [string]$user.Guid
+    $recipient = if ($user) { Invoke-ExLicExo { Get-Recipient -Identity $identity -ErrorAction Stop } }
     $type = [string]($recipient.RecipientTypeDetails ?? $user.RecipientTypeDetails)
     $hasMailbox = $type -like '*Mailbox' -and $type -notlike 'Remote*'
     $state = [ordered]@{
+        found             = [bool]$user
+        identity          = $identity
         recipientType     = $type
         hasMailbox        = $hasMailbox
         exchangeGuid      = [string]$recipient.ExchangeGuid
@@ -621,21 +634,19 @@ function Get-ExLicMailboxState {
         delayHold         = $false
     }
     if ($hasMailbox) {
-        $m = ConvertTo-ExLicMailbox (Get-Mailbox -Identity $Identity -ErrorAction Stop)
+        $m = ConvertTo-ExLicMailbox (Get-Mailbox -Identity $identity -ErrorAction Stop)
         foreach ($p in $m.PSObject.Properties) { $state[$p.Name] = $p.Value }
     } elseif ($type -eq 'MailUser' -and -not (Test-ExLicGuid $state.exchangeGuid)) {
-        $mu = Invoke-ExLicExo { Get-MailUser -Identity $Identity -ErrorAction Stop }
+        $mu = Invoke-ExLicExo { Get-MailUser -Identity $identity -ErrorAction Stop }
         $state.exchangeGuid = [string]$mu.ExchangeGuid
     }
-    if ($ObjectId) {
-        $soft = @(Invoke-ExLicExo { Get-Mailbox -SoftDeletedMailbox -Filter "ExternalDirectoryObjectId -eq '$ObjectId'" -ErrorAction Stop } | Where-Object { $_ })
-        if ($soft.Count) {
-            $state.softDeleted = $true
-            $state.softDeletedHolds = @($soft | ForEach-Object {
-                    $sm = ConvertTo-ExLicMailbox $_
-                    Get-ExLicHolds -Mailbox $sm -TreatOrgRetentionAsHold $false
-                })
-        }
+    $soft = @(Invoke-ExLicExo { Get-Mailbox -SoftDeletedMailbox -Filter "ExternalDirectoryObjectId -eq '$($ObjectId.Replace("'", "''"))'" -ErrorAction Stop } | Where-Object { $_ })
+    if ($soft.Count) {
+        $state.softDeleted = $true
+        $state.softDeletedHolds = @($soft | ForEach-Object {
+                $sm = ConvertTo-ExLicMailbox $_
+                Get-ExLicHolds -Mailbox $sm -TreatOrgRetentionAsHold $false
+            })
     }
     [pscustomobject]$state
 }
@@ -655,30 +666,36 @@ function Get-ExLicMailboxContent {
 }
 
 function Get-ExLicMigration {
-    param([string]$Upn)
+    param([string]$Identity, [string]$Upn)
     if ($null -eq $script:Ctx.MigrationUsers) {
         $script:Ctx.MigrationUsers = @(Get-MigrationUser -ResultSize Unlimited -ErrorAction Stop)
     }
     $hit = $script:Ctx.MigrationUsers | Where-Object { [string]$_.Identity -eq $Upn -or [string]$_.EmailAddress -eq $Upn } | Select-Object -First 1
     if ($hit) { return "MigrationUser:$($hit.Status)" }
-    $move = Invoke-ExLicExo { Get-MoveRequest -Identity $Upn -ErrorAction Stop }
+    $move = Invoke-ExLicExo { Get-MoveRequest -Identity $Identity -ErrorAction Stop }
     if ($move) { return "MoveRequest:$($move.Status)" }
     $null
 }
 
 function Clear-ExLicPreviousMailbox {
-    param([string]$Identity)
-    Set-User -Identity $Identity -PermanentlyClearPreviousMailboxInfo -Confirm:$false -ErrorAction Stop
+    param([Parameter(Mandatory)][string]$ObjectId)
+    $user = Get-ExLicExchangeUser $ObjectId
+    if (-not $user) { throw "User $ObjectId was not found in Exchange Online." }
+    Set-User -Identity ([string]$user.Guid) -PermanentlyClearPreviousMailboxInfo -Confirm:$false -ErrorAction Stop
 }
 
 function Get-ExLicPendingDelicense {
-    param([string]$Identity)
-    Invoke-ExLicExo { Get-PendingDelicenseUser -Identity $Identity -ErrorAction Stop }
+    param([Parameter(Mandatory)][string]$ObjectId)
+    $user = Get-ExLicExchangeUser $ObjectId
+    if (-not $user) { throw "User $ObjectId was not found in Exchange Online." }
+    Invoke-ExLicExo { Get-PendingDelicenseUser -Identity ([string]$user.Guid) -ErrorAction Stop }
 }
 
 function Start-ExLicExpediteDelicensing {
-    param([string]$Identity)
-    Expedite-Delicensing -Identity $Identity -ErrorAction Stop | Out-Null
+    param([Parameter(Mandatory)][string]$ObjectId)
+    $user = Get-ExLicExchangeUser $ObjectId
+    if (-not $user) { throw "User $ObjectId was not found in Exchange Online." }
+    Expedite-Delicensing -Identity ([string]$user.Guid) -ErrorAction Stop | Out-Null
 }
 
 #endregion
@@ -693,13 +710,13 @@ function Get-ExLicUserFacts {
     if (-not $facts.user) { return $facts }
     $upn = [string]$facts.user.userPrincipalName
     $facts.sources = @(Get-ExLicExchangeSources -User $facts.user -Skus (Get-ExLicSkus))
-    try { $facts.mailbox = Get-ExLicMailboxState -Identity $upn -ObjectId $facts.user.id }
+    try { $facts.mailbox = Get-ExLicMailboxState -ObjectId $facts.user.id }
     catch { $facts.errors += "mailbox state: $($_.Exception.Message)" }
     if ($facts.mailbox -and $facts.mailbox.hasMailbox) {
-        try { $facts.migration = Get-ExLicMigration -Upn $upn } catch { $facts.errors += "migration status: $($_.Exception.Message)" }
+        try { $facts.migration = Get-ExLicMigration -Identity $facts.mailbox.identity -Upn $upn } catch { $facts.errors += "migration status: $($_.Exception.Message)" }
         try { $facts.orgHolds = @((Get-ExLicOrgConfig).holds) } catch { $facts.errors += "organization holds: $($_.Exception.Message)" }
         if ($IncludeContent) {
-            try { $facts.content = Get-ExLicMailboxContent -Identity $upn } catch { $facts.errors += "content: $($_.Exception.Message)" }
+            try { $facts.content = Get-ExLicMailboxContent -Identity $facts.mailbox.identity } catch { $facts.errors += "content: $($_.Exception.Message)" }
         }
     }
     $facts
@@ -754,6 +771,7 @@ function Invoke-ExLicAddBatch {
         Update-ExLicLock
         # Preflight runs again right before the add; the newly added users have not consumed seats yet.
         $check = Invoke-ExLicPreflightCheck -Id $record.id -Settings $Settings -State $record -SeatOffset $added
+        if ($check.upn) { $record.upn = $check.upn }
         if (-not $check.passed) {
             $before = $record.state
             $record.state = 'Blocked'; $record.reasons = @($check.reasons)
@@ -812,6 +830,9 @@ function Invoke-ExLicMonitor {
     $detected = [System.Collections.Generic.List[object]]::new()
     foreach ($m in $members) {
         $record = $records[[string]$m.id]
+        if ($record -and $m.userPrincipalName -and $record.upn -ne $m.userPrincipalName) {
+            $record.upn = [string]$m.userPrincipalName; Save-ExLicUserState $record
+        }
         if (-not $record -or $record.state -in 'Queued', 'Blocked', 'Removed', 'Remediated') {
             # A queued user with a saved baseline was added by a run that stopped before recording it.
             $source = if ($record -and $record.state -eq 'Queued' -and $record.baselineExchangeGuid) { 'App' } else { 'Outside' }
@@ -973,9 +994,9 @@ function Invoke-ExLicRemediationStep {
         }
         'Delicensing' {
             if ((Get-ExLicOrgConfig).delayedDelicensing) {
-                if (Get-ExLicPendingDelicense -Identity $Record.upn) {
+                if (Get-ExLicPendingDelicense -ObjectId $Record.id) {
                     if (-not $Record.expedited) {
-                        Start-ExLicExpediteDelicensing -Identity $Record.upn
+                        Start-ExLicExpediteDelicensing -ObjectId $Record.id
                         $Record.expedited = $true
                         Save-ExLicUserState $Record
                         Write-ExLicAudit -Action 'ExpeditedDelicensing' -Target $Record
@@ -987,26 +1008,26 @@ function Invoke-ExLicRemediationStep {
             Save-ExLicUserState $Record
         }
         'WaitForMailUser' {
-            $mbx = Get-ExLicMailboxState -Identity $Record.upn -ObjectId $Record.id
+            $mbx = Get-ExLicMailboxState -ObjectId $Record.id
             if ($mbx.hasMailbox) { return $false }
             if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
             $Record.remediationStep = 'ClearPreviousInfo'
             Save-ExLicUserState $Record
         }
         'ClearPreviousInfo' {
-            $mbx = Get-ExLicMailboxState -Identity $Record.upn -ObjectId $Record.id
+            $mbx = Get-ExLicMailboxState -ObjectId $Record.id
             if ($mbx.hasMailbox) { $Record.remediationStep = 'WaitForMailUser'; Save-ExLicUserState $Record; return $false }
             if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
-            if ((Get-ExLicMigration -Upn $Record.upn)) { Set-ExLicNeedsReview $Record (New-ExLicReason MigrationExists); return $false }
+            if ((Get-ExLicMigration -Identity $mbx.identity -Upn $Record.upn)) { Set-ExLicNeedsReview $Record (New-ExLicReason MigrationExists); return $false }
             if (($mbx.previousType -and $mbx.previousType -ne 'None') -or $mbx.softDeleted) {
-                Clear-ExLicPreviousMailbox -Identity $Record.upn
+                Clear-ExLicPreviousMailbox -ObjectId $Record.id
                 Write-ExLicAudit -Action 'ClearedPreviousMailboxInfo' -Target $Record -Before @{ previousType = $mbx.previousType } -After @{ previousType = 'None' }
             }
             $Record.remediationStep = 'Verify'
             Save-ExLicUserState $Record
         }
         'Verify' {
-            $mbx = Get-ExLicMailboxState -Identity $Record.upn -ObjectId $Record.id
+            $mbx = Get-ExLicMailboxState -ObjectId $Record.id
             if ($mbx.hasMailbox -or ($mbx.previousType -and $mbx.previousType -ne 'None')) { return $false }
             $Record.remediationStep = ''; $Record.state = 'Remediated'; $Record.blockReadd = $true
             $Record.remediatedUtc = (Get-ExLicNow).ToString('o'); $Record.exchangeGuid = $mbx.exchangeGuid; $Record.recipientType = $mbx.recipientType
@@ -1030,6 +1051,8 @@ function Invoke-ExLicRemediation {
         if (-not $approved -and ($Settings.mode -ne 'Auto' -or $Status.paused)) { continue }
         Update-ExLicLock
         try {
+            $current = Get-ExLicDirectoryUser -Id $record.id
+            if ($current) { $record.upn = [string]$current.userPrincipalName }
             if (-not $record.remediationStep) {
                 $record.remediationStep = 'Evidence'; $record.state = 'Remediating'
                 $record.remediationStartedUtc = (Get-ExLicNow).ToString('o'); $record.expedited = $false
@@ -1134,8 +1157,9 @@ function Invoke-ExLicRequest {
         'Approve' {
             $record = Get-ExLicUserState $p.id
             if (-not $record -or $record.state -ne 'NeedsReview') { throw 'The user is not waiting for review.' }
-            if ([string]$p.confirmUpn -ne $record.upn) { throw 'The typed user principal name does not match.' }
             $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
+            if ($facts.user) { $record.upn = [string]$facts.user.userPrincipalName }
+            if ([string]$p.confirmUpn -ne $record.upn) { Save-ExLicUserState $record; throw 'The typed user principal name does not match.' }
             $record.approvedBy = [string]$Request.requestedBy
             $problem = Test-ExLicRemediationSafety -Facts $facts -Record $record -Settings $Settings
             if ($problem) {

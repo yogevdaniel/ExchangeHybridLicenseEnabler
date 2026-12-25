@@ -7,6 +7,12 @@ BeforeAll {
     $script:SkuK = '22222222-2222-2222-2222-222222222222'
     $script:Group = 'aaaaaaaa-0000-0000-0000-000000000001'
 
+    # Resolves like Exchange does: by object ID or by the user's current UPN.
+    function global:Find-FakeUser {
+        param([string]$Key)
+        $global:F.Users.Values | Where-Object { $_.user.id -eq $Key -or $_.user.userPrincipalName -eq $Key } | Select-Object -First 1
+    }
+
     function New-FakeUser {
         param([string]$Id, [string]$Guid = ([guid]::NewGuid().ToString()), [hashtable]$Mailbox, [object[]]$Licenses = @())
         $global:F.Users[$Id] = @{
@@ -98,16 +104,21 @@ Describe 'Engine scenarios' {
             }
         }
         Mock -ModuleName ExLic.Engine Get-ExLicMailboxState {
-            $id = $Identity.Split('@')[0]
-            [pscustomobject]$global:F.Users[$id].mbx.Clone()
+            $u = Find-FakeUser $(if ($PesterBoundParameters.ContainsKey('Identity')) { $Identity } else { $ObjectId })
+            if (-not $u) {
+                return [pscustomobject]@{ found = $false; identity = ''; recipientType = ''; hasMailbox = $false; exchangeGuid = ''; previousType = ''; softDeleted = $false; softDeletedHolds = @(); softDeletedMailboxes = @(); litigationHold = $false; inPlaceHolds = @(); complianceTagHold = $false; delayHold = $false }
+            }
+            $state = $u.mbx.Clone(); $state.found = $true; $state.identity = $u.user.id
+            [pscustomobject]$state
         }
-        Mock -ModuleName ExLic.Engine Get-ExLicMailboxContent { [pscustomobject]$global:F.Users[$Identity.Split('@')[0]].content }
-        Mock -ModuleName ExLic.Engine Get-ExLicMigration { $global:F.Users[$Upn.Split('@')[0]].migration }
+        Mock -ModuleName ExLic.Engine Get-ExLicMailboxContent { [pscustomobject](Find-FakeUser $Identity).content }
+        Mock -ModuleName ExLic.Engine Get-ExLicMigration { (Find-FakeUser $(if ($PesterBoundParameters.ContainsKey('Upn')) { $Upn } else { $Identity })).migration }
         Mock -ModuleName ExLic.Engine Get-ExLicOrgConfig { [pscustomobject]@{ holds = $global:F.OrgHolds; delayedDelicensing = $global:F.Delayed } }
         Mock -ModuleName ExLic.Engine Clear-ExLicPreviousMailbox {
             if ($global:F.FailClear) { throw 'simulated interruption' }
-            $global:F.Cleared.Add($Identity)
-            $m = $global:F.Users[$Identity.Split('@')[0]].mbx; $m.previousType = 'None'; $m.softDeleted = $false
+            $u = Find-FakeUser $(if ($PesterBoundParameters.ContainsKey('Identity')) { $Identity } else { $ObjectId })
+            $global:F.Cleared.Add($u.user.userPrincipalName)
+            $u.mbx.previousType = 'None'; $u.mbx.softDeleted = $false
         }
         Set-FakeSettings
     }
@@ -242,6 +253,32 @@ Describe 'Engine scenarios' {
             (Get-FakeState 'mail').state | Should -Be 'Remediated'
         }
 
+        It 'E1: a renamed user whose old address was reused never affects the other person' {
+            Set-FakeDuplicate 'dup'
+            $global:F.FailClear = $true
+            Invoke-Run
+            $global:F.FailClear = $false
+            $global:F.Users.dup.user.userPrincipalName = 'renamed@contoso.test'
+            (New-FakeUser -Id 'other' -Mailbox @{ previousType = 'UserMailbox' }).user.userPrincipalName = 'dup@contoso.test'
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+            Invoke-Run
+            $global:F.Users.other.mbx.previousType | Should -Be 'UserMailbox'
+            $global:F.Users.dup.mbx.previousType | Should -Be 'None'
+            (Get-FakeState 'dup').upn | Should -Be 'renamed@contoso.test'
+        }
+
+        It 'E1: a renamed user is cleaned up, not reported as done while the mailbox remains' {
+            Set-FakeDuplicate 'dup'
+            $global:F.FailClear = $true
+            Invoke-Run
+            $global:F.FailClear = $false
+            $global:F.Users.dup.user.userPrincipalName = 'renamed@contoso.test'
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+            Invoke-Run
+            $global:F.Users.dup.mbx.previousType | Should -Be 'None'
+            (Get-FakeState 'dup').state | Should -Be 'Remediated'
+        }
+
         It 'takes no action in <mode> mode' -ForEach @(@{ mode = 'ReportOnly'; state = 'Duplicate' }, @{ mode = 'ApprovalRequired'; state = 'NeedsReview' }) {
             Set-FakeSettings @{ mode = $mode }
             Set-FakeDuplicate 'dup'
@@ -317,6 +354,39 @@ Describe 'Engine scenarios' {
         $global:F.Added.Count | Should -Be 3
         Invoke-Run AddBatch
         $global:F.Added.Count | Should -Be 3
+    }
+}
+
+Describe 'Exchange adapters' {
+    BeforeAll {
+        function global:Get-User { param($Identity, $Filter) }
+        function global:Get-Recipient { param($Identity) }
+        function global:Get-Mailbox { param($Identity, $Filter, [switch]$SoftDeletedMailbox) }
+        function global:Get-MailUser { param($Identity) }
+        # -Confirm lands in $args; declaring it crashes PSScriptAnalyzer 1.25.
+        function global:Set-User { param($Identity, [switch]$PermanentlyClearPreviousMailboxInfo) }
+    }
+    AfterAll {
+        foreach ($name in 'Get-User', 'Get-Recipient', 'Get-Mailbox', 'Get-MailUser', 'Set-User') { Remove-Item "function:global:$name" }
+    }
+
+    It 'E1: clears the previous mailbox only on the object with this Entra ID' {
+        InModuleScope ExLic.Engine {
+            Mock Get-User { [pscustomobject]@{ Guid = 'exo-guid'; ExternalDirectoryObjectId = 'obj-1' } }
+            Mock Set-User {}
+            Clear-ExLicPreviousMailbox -ObjectId 'obj-1'
+            Should -Invoke Get-User -ParameterFilter { $Filter -eq "ExternalDirectoryObjectId -eq 'obj-1'" }
+            Should -Invoke Set-User -ParameterFilter { $Identity -eq 'exo-guid' } -Times 1 -Exactly
+        }
+    }
+
+    It 'E1: refuses to clear when Exchange returns another object' {
+        InModuleScope ExLic.Engine {
+            Mock Get-User { [pscustomobject]@{ Guid = 'g'; ExternalDirectoryObjectId = 'someone-else' } }
+            Mock Set-User {}
+            { Clear-ExLicPreviousMailbox -ObjectId 'obj-1' } | Should -Throw '*different ExternalDirectoryObjectId*'
+            Should -Invoke Set-User -Times 0 -Exactly
+        }
     }
 }
 
