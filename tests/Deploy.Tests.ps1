@@ -42,6 +42,52 @@ Describe 'Deployment quota handling' {
     }
 }
 
+Describe 'D1: licensing a group that already has members' {
+    BeforeAll {
+        InModuleScope ExLic.Deploy {
+            $script:e5 = [pscustomobject]@{ skuId = 'e5'; servicePlans = @([pscustomobject]@{ servicePlanName = 'EXCHANGE_S_ENTERPRISE'; servicePlanId = 'p1' }) }
+        }
+    }
+
+    It 'applies the group type checks to a group adopted by name' {
+        InModuleScope ExLic.Deploy {
+            Mock Invoke-ExLicGraph { @{ value = @([pscustomobject]@{ id = 'g'; displayName = 'Mail'; securityEnabled = $true; onPremisesSyncEnabled = $true }) } }
+            { New-ExLicGroupIfNeeded -Answers @{ managedGroupName = 'Mail'; namePrefix = 'exlic' } -Manifest @{} } | Should -Throw '*cloud-only*'
+        }
+    }
+
+    It 'counts every member who would get a new mailbox plan' {
+        InModuleScope ExLic.Deploy {
+            Mock Invoke-ExLicGraph {
+                if ($Path -like '*page2*') { return [pscustomobject]@{ value = @(1..30) } }
+                [pscustomobject]@{ value = @(1..100); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/groups/g/members?page2' }
+            }
+            $group = @{ id = 'g'; assignedLicenses = @() }
+            Get-ExLicGroupExposure -Group $group -Sku $script:e5 | Should -Be 130
+            $group.assignedLicenses = @(@{ skuId = 'e5'; disabledPlans = @('p1') })
+            Get-ExLicGroupExposure -Group $group -Sku $script:e5 | Should -Be 130
+            $group.assignedLicenses = @(@{ skuId = 'e5'; disabledPlans = @() })
+            Get-ExLicGroupExposure -Group $group -Sku $script:e5 | Should -Be 0
+        }
+    }
+
+    It 'requires an explicit approval before licensing existing members' {
+        InModuleScope ExLic.Deploy {
+            Mock Write-ExLicLog {}
+            $answers = @{ managedGroupName = 'Mail'; groupMembersToLicense = 3 }
+            $script:Run.Options = @{ Force = $true }; $script:Run.Params = @{}
+            { Confirm-ExLicGroupMembers $answers } | Should -Throw '*allowGroupWithMembers*'
+            $script:Run.Params = @{ allowGroupWithMembers = $true }
+            { Confirm-ExLicGroupMembers $answers } | Should -Not -Throw
+            $script:Run.Options = @{}; $script:Run.Params = @{}
+            Mock Read-Host { 'y' }
+            { Confirm-ExLicGroupMembers $answers } | Should -Throw '*Cancelled*'
+            Mock Read-Host { '3' }
+            { Confirm-ExLicGroupMembers $answers } | Should -Not -Throw
+        }
+    }
+}
+
 Describe 'Upgrade defaults' {
     It 'offers the region of the existing resources, not of their resource group' {
         InModuleScope ExLic.Deploy {

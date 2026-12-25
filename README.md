@@ -117,6 +117,8 @@ The script signs you in (MFA supported), shows the tenant and permissions, asks 
 
 Unattended: copy `deploy.parameters.sample.json`, edit it and add `-ParameterFile params.json -Force`. Certificate app-only sign-in: `-TenantId -ApplicationId -CertificateThumbprint`.
 
+The license is applied to the whole managed group at once. If an existing group (chosen by ID or name) has members that would get a new mailbox plan, the script shows how many and asks you to type the number; unattended runs stop unless the parameter file has `"allowGroupWithMembers": true`.
+
 ## Remove
 
 ```powershell

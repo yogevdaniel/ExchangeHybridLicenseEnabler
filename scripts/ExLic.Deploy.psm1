@@ -345,10 +345,12 @@ function Read-ExLicAnswers {
         }
     }
     if ($groupChoice) {
-        $g = Invoke-ExLicGraph -Path "groups/$groupChoice`?`$select=id,displayName,securityEnabled,mailEnabled,onPremisesSyncEnabled,membershipRule,isAssignableToRole"
-        if (-not $g.securityEnabled -or $g.onPremisesSyncEnabled -or $g.membershipRule -or $g.isAssignableToRole) { throw "Group '$($g.displayName)' must be a cloud-only, assigned-membership security group that is not role-assignable." }
-        $a.managedGroupId = $g.id; $a.managedGroupName = $g.displayName
-    } else { $a.managedGroupName = $newName }
+        $group = Find-ExLicGroup -Id $groupChoice
+        $a.managedGroupId = $group.id; $a.managedGroupName = $group.displayName
+    } else {
+        $a.managedGroupName = $newName
+        $group = Find-ExLicGroup -Name $newName
+    }
 
     $rank = { param($s)
         $names = @($s.servicePlans.servicePlanName)
@@ -374,6 +376,7 @@ function Read-ExLicAnswers {
         -Validate { param($v) $v -eq 'all' -or (@($v -split '\s*,\s*' | Where-Object { $userPlans.servicePlanName -notcontains $_ }).Count -eq 0 -and ($v -split '\s*,\s*' | Where-Object { $mailbox -contains $_ })) } `
         -ErrorText 'Choose plan names from the list, including at least one mailbox plan.'
     $a.servicePlans = if ($planText -eq 'all') { @($userPlans.servicePlanName) } else { @("$planText" -split '\s*,\s*') }
+    $a.groupMembersToLicense = if ($group) { Get-ExLicGroupExposure -Group $group -Sku $sku } else { 0 }
     if (($a.servicePlans -match 'DESKLESS') -and -not ($a.servicePlans -match '^EXCHANGE_S_(ENTERPRISE|STANDARD)')) {
         Write-ExLicLog 'This is Exchange Online Kiosk (2 GB mailbox). Choose another license if that is not intended.' Warn
     }
@@ -445,15 +448,63 @@ function Get-ExLicGroupMarker { param([string]$Prefix) "Managed by ExchangeHybri
 
 function Get-ExLicAppTag { param([string]$Prefix, [string]$SubscriptionId) "exlic:$Prefix`:$SubscriptionId" }
 
+function Get-ExLicGroupMemberCount {
+    param([string]$GroupId)
+    $path = "groups/$GroupId/members?`$select=id&`$top=999"
+    $count = 0
+    while ($path) {
+        $page = Invoke-ExLicGraph -Path $path
+        $count += @($page.value | Where-Object { $_ }).Count
+        $path = "$($page.'@odata.nextLink')" -replace '^https://graph\.microsoft\.com/v1\.0/', ''
+    }
+    $count
+}
+
+function Find-ExLicGroup {
+    <# A group chosen by ID and one adopted by name must pass the same checks. #>
+    param([string]$Id, [string]$Name)
+    $select = '$select=id,displayName,description,securityEnabled,mailEnabled,onPremisesSyncEnabled,membershipRule,isAssignableToRole,assignedLicenses'
+    if ($Id) { $g = Invoke-ExLicGraph -Path "groups/$Id`?$select" }
+    else {
+        $filter = [uri]::EscapeDataString($Name.Replace("'", "''"))
+        $hit = @((Invoke-ExLicGraph -Path "groups?`$filter=displayName eq '$filter'&$select").value | Where-Object { $_ })
+        if ($hit.Count -gt 1) { throw "More than one group is named '$Name'; pass managedGroupId instead." }
+        if (-not $hit.Count) { return }
+        $g = $hit[0]
+    }
+    if (-not $g.securityEnabled -or $g.mailEnabled -or $g.onPremisesSyncEnabled -or $g.membershipRule -or $g.isAssignableToRole) {
+        throw "Group '$($g.displayName)' must be a cloud-only, assigned-membership security group that is not role-assignable."
+    }
+    $g
+}
+
+function Get-ExLicGroupExposure {
+    <# Members who would get a mailbox plan, without preflight, the moment the license is assigned to the group. #>
+    param($Group, $Sku)
+    $mailboxPlans = @($Sku.servicePlans | Where-Object { $script:MailboxPlanNames -contains $_.servicePlanName } | ForEach-Object { "$($_.servicePlanId)" })
+    $assigned = @($Group.assignedLicenses | Where-Object { $_.skuId -eq $Sku.skuId })
+    if ($assigned.Count -and @($mailboxPlans | Where-Object { @($assigned[0].disabledPlans) -notcontains $_ }).Count) { return 0 }
+    Get-ExLicGroupMemberCount $Group.id
+}
+
+function Confirm-ExLicGroupMembers {
+    param($Answers)
+    $count = [int]$Answers.groupMembersToLicense
+    if (-not $count -or "$($script:Run.Params['allowGroupWithMembers'])" -eq 'True') { return }
+    $what = "Group '$($Answers.managedGroupName)' has $count member(s). Assigning the license gives all of them a mailbox plan at once, without preflight."
+    if (Test-ExLicUnattended) { throw "$what Use an empty group, or set allowGroupWithMembers to true in the parameter file." }
+    Write-ExLicLog $what Warn
+    if ((Read-Host "Type $count to license all $count member(s), or press Enter to cancel") -ne "$count") { throw 'Cancelled: the managed group has members.' }
+}
+
 function New-ExLicGroupIfNeeded {
     param($Answers, $Manifest)
     if ($Answers.managedGroupId) { return $Answers.managedGroupId }
     $name = $Answers.managedGroupName
-    $hit = @((Invoke-ExLicGraph -Path "groups?`$filter=displayName eq '$($name.Replace("'", "''"))'&`$select=id,displayName,description").value)
-    if ($hit.Count -gt 1) { throw "More than one group is named '$name'; pass managedGroupId instead." }
-    if ($hit.Count -eq 1) {
-        if ("$($hit[0].description)".Contains((Get-ExLicGroupMarker $Answers.namePrefix))) { $Manifest.createdGroup = $true }
-        return $hit[0].id
+    $hit = Find-ExLicGroup -Name $name
+    if ($hit) {
+        if ("$($hit.description)".Contains((Get-ExLicGroupMarker $Answers.namePrefix))) { $Manifest.createdGroup = $true }
+        return $hit.id
     }
     $g = Invoke-ExLicGraph -Method POST -Path 'groups' -Body @{
         displayName = $name; mailEnabled = $false; securityEnabled = $true
@@ -775,6 +826,7 @@ function Invoke-ExLicDeployment {
         if (Test-ExLicWhatIf) {
             Write-ExLicLog 'No changes will be made.' WhatIf
             if (-not $answers.managedGroupId) { Write-ExLicLog "Create group $($answers.managedGroupName) and assign $($answers.skuPartNumber)" WhatIf }
+            if ($answers.groupMembersToLicense) { Write-ExLicLog "Stop unless approved: $($answers.groupMembersToLicense) member(s) of $($answers.managedGroupName) would be licensed without preflight" WhatIf }
             Write-ExLicLog "Create or update app registration ExLic-$($answers.namePrefix)-web, administrative unit, Exchange role group, runbook, schedules and web app" WhatIf
             if ($answers.resourceGroupExists) {
                 $preview = @{ namePrefix = $answers.namePrefix; webClientId = '00000000-0000-0000-0000-000000000000'; organization = 'example.onmicrosoft.com'; groupId = '00000000-0000-0000-0000-000000000000'; appServiceSku = $answers.appServiceSku; location = $answers.location }
@@ -782,6 +834,7 @@ function Invoke-ExLicDeployment {
             } else { Write-ExLicLog "Create resource group $($answers.resourceGroup) and deploy infra/main.bicep" WhatIf }
             return
         }
+        Confirm-ExLicGroupMembers $answers
         if (-not (Confirm-ExLicStep 'Deploy with these settings?')) { Write-ExLicLog 'Cancelled.' Warn; return }
 
         $manifest = Get-ExLicExistingManifest $answers.subscriptionId $answers.resourceGroup $answers.namePrefix
