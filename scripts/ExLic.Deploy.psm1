@@ -534,6 +534,7 @@ function Set-ExLicManagedGroup {
     $Manifest.createdGroup = $false
     $groupId = New-ExLicGroupIfNeeded -Answers $Answers -Manifest $Manifest
     if ($previous -and $previous -ne $groupId) {
+        $Manifest.previousGroupId = $previous
         $Manifest.addedGroupLicense = $false
         $Manifest.Remove('licenseSkuId')
         Write-ExLicLog "The managed group changed. The previous group $previous keeps its license and members, and the engine no longer manages it." Warn
@@ -628,11 +629,11 @@ function Set-ExLicGroupPermission {
             Invoke-ExLicRetry -What 'administrative unit membership' {
                 $members = @((Invoke-ExLicGraph -Path "directory/administrativeUnits/$($au.id)/members?`$select=id").value | Where-Object { $_ })
                 $others = @($members | Where-Object { $_.id -ne $GroupId })
-                if ($others.Count -and $au.description -ne $script:AuDescription) { throw "Administrative unit $auName contains other objects." }
+                # Only this deployment's previous group may be moved out; anything else belongs to someone else.
+                if (@($others | Where-Object { $au.description -ne $script:AuDescription -or $_.id -ne $Manifest.previousGroupId }).Count) { throw "Administrative unit $auName contains other objects." }
                 foreach ($o in $others) {
-                    # Our own unit, so anything else is a previously managed group.
                     Invoke-ExLicGraph -Method DELETE -Path "directory/administrativeUnits/$($au.id)/members/$($o.id)/`$ref"
-                    Write-ExLicLog "Removed $($o.id) from administrative unit $auName."
+                    Write-ExLicLog "Removed the previous managed group $($o.id) from administrative unit $auName."
                 }
                 if ($members.Count -eq $others.Count) { Invoke-ExLicGraph -Method POST -Path "directory/administrativeUnits/$($au.id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/groups/$GroupId" } }
             } | Out-Null

@@ -153,11 +153,27 @@ Describe 'D3: broader permissions need consent and are withdrawn' {
                 if ($Method -eq 'POST') { return @{ id = 'ra' } }
                 @{ value = @() }
             }
-            $manifest = @{ groupPermission = 'GraphAppRole' }
+            $manifest = @{ groupPermission = 'GraphAppRole'; previousGroupId = 'old' }
             Set-ExLicGroupPermission -Answers @{ namePrefix = 'exlic' } -Manifest $manifest -PrincipalId 'e' -GroupId 'new'
             $manifest.groupPermission | Should -Be 'AdministrativeUnit'
             $script:deleted | Should -Contain 'directory/administrativeUnits/au/members/old/$ref'
             $script:deleted | Should -Contain 'servicePrincipals/e/appRoleAssignments/a1'
+        }
+    }
+
+    It 'leaves other objects in the administrative unit alone' {
+        InModuleScope ExLic.Deploy {
+            Mock Write-ExLicLog {}
+            Mock Invoke-ExLicRetry { & $Action }
+            $script:deleted = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-ExLicGraph {
+                if ($Method -eq 'DELETE') { $script:deleted.Add($Path); return }
+                if ($Path -like 'directory/administrativeUnits[?]*') { return @{ value = @(@{ id = 'au'; description = $script:AuDescription }) } }
+                if ($Path -like 'directory/administrativeUnits/au/members[?]*') { return @{ value = @(@{ id = 'someone-elses-group' }) } }
+                @{ value = @() }
+            }
+            { Set-ExLicGroupPermission -Answers @{ namePrefix = 'exlic' } -Manifest @{ previousGroupId = 'old' } -PrincipalId 'e' -GroupId 'new' } | Should -Throw '*allowBroadGroupPermission*'
+            $script:deleted | Should -BeNullOrEmpty
         }
     }
 
