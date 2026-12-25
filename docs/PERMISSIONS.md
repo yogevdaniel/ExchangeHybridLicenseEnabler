@@ -9,6 +9,7 @@ The deployment script lists these and asks for confirmation before granting them
 | Graph `User.Read.All` | Read sync status, usage location and license assignments. |
 | Graph `GroupMember.Read.All` | List managed group members. |
 | Graph `Organization.Read.All` | Read SKUs and free seats. |
+| Graph `Application.Read.All` | Confirm from the web app's role assignments that whoever requested an approval, rejection, settings change or breaker reset is an Admin. |
 | `Groups Administrator` scoped to an administrative unit containing only the managed group | Add and remove members of that group only. Fallback: `GroupMember.ReadWrite.All` if the scoped assignment is not possible, only with approval (`allowBroadGroupPermission`); it is removed again once the scoped role works. Changing the managed group moves the administrative unit to the new group. |
 | `Exchange.ManageAsApp` | App-only Exchange Online PowerShell. |
 | Exchange `View-Only Recipients` | Recipient, mailbox, folder statistics, migration and delicensing reads. |

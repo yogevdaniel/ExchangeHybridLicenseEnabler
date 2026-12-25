@@ -48,6 +48,7 @@ function Get-ExLicDefaultSettings {
         groupName               = ''
         skuId                   = ''
         skuPartNumber           = ''
+        webServicePrincipalId   = ''
         batchSize               = 10
         maxPerDay               = 50
         addSchedule             = [ordered]@{ enabled = $true; days = @(0, 1, 2, 3, 4); time = '09:00'; timeZone = 'Asia/Jerusalem' }
@@ -105,6 +106,9 @@ $script:MaxConsecutiveCheckFailures = 3
 # Web requests: give up after this many attempts, and store preflight results this many per row.
 $script:MaxRequestAttempts = 3
 $script:ResultRowSize = 50
+
+# The web app's Admin app role; the same ID as in scripts\ExLic.Deploy.psm1.
+$script:AdminAppRoleId = 'b4a1c2d3-3333-4c6e-9a01-5f2e8d7c6b03'
 
 function New-ExLicReason {
     param([Parameter(Mandatory)][string]$Code, [object[]]$Arguments = @())
@@ -597,12 +601,40 @@ function Get-ExLicSkus {
 
 function Get-ExLicGroupMembers {
     param([string]$GroupId)
-    $path = "groups/$GroupId/members/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999"
-    while ($path) {
-        $r = Invoke-ExLicGraph -Path $path
+    Get-ExLicGraphPages "groups/$GroupId/members/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999"
+}
+
+function Get-ExLicGraphPages {
+    param([string]$Path)
+    while ($Path) {
+        $r = Invoke-ExLicGraph -Path $Path
         $r.value
-        $path = $r.'@odata.nextLink'
+        $Path = $r.'@odata.nextLink'
     }
+}
+
+function Get-ExLicAppRoleAssignments {
+    <# Who holds which app role of the web app (needs Application.Read.All). #>
+    param([string]$ResourceId)
+    Get-ExLicGraphPages "servicePrincipals/$ResourceId/appRoleAssignedTo?`$top=999"
+}
+
+function Get-ExLicDirectGroups {
+    param([string]$UserId)
+    Get-ExLicGraphPages "users/$UserId/memberOf/microsoft.graph.group?`$select=id&`$top=999" | ForEach-Object { $_.id }
+}
+
+function Test-ExLicAppAdmin {
+    <# The web identity can write any request row, so the role in the row is not trusted for Admin actions. #>
+    param([string]$UserId, $Settings)
+    if (-not $UserId) { return $false }
+    if (-not $Settings.webServicePrincipalId) { throw 'Admin actions cannot be verified; run Deploy-ExLicEnabler.ps1 again.' }
+    $admins = @(Get-ExLicAppRoleAssignments $Settings.webServicePrincipalId | Where-Object { $_.appRoleId -eq $script:AdminAppRoleId })
+    if (@($admins | Where-Object { $_.principalId -eq $UserId }).Count) { return $true }
+    $groups = @($admins | Where-Object principalType -eq 'Group' | ForEach-Object { $_.principalId })
+    if (-not $groups.Count) { return $false }
+    # Entra gives a group's app role to its direct members only.
+    @(Get-ExLicDirectGroups $UserId | Where-Object { $groups -contains $_ }).Count -gt 0
 }
 
 function Test-ExLicGroupMember {
@@ -1341,7 +1373,7 @@ function Invoke-ExLicRequest {
     $p = $Request.payload
     $actor = @{ Actor = [string]$Request.requestedBy; ActorType = 'user' }
     $adminOnly = @('Approve', 'Reject', 'Settings', 'Resume')
-    if ($Request.type -in $adminOnly -and $Request.requestedByRole -ne 'Admin') { throw 'Only an Admin can perform this action.' }
+    if ($Request.type -in $adminOnly -and ($Request.requestedByRole -ne 'Admin' -or -not (Test-ExLicAppAdmin -UserId $Request.requestedById -Settings $Settings))) { throw 'Only an Admin can perform this action.' }
     if ($Request.requestedByRole -notin 'Admin', 'Operator') { throw 'The requester has no permission for this action.' }
 
     switch ($Request.type) {
@@ -1644,7 +1676,7 @@ function Initialize-ExLicSettings {
     $provided = if ($Json) { $Json | ConvertFrom-Json -AsHashtable } else { @{} }
     $existing = ConvertFrom-ExLicRow (Get-ExLicEntity 'config' 'config' 'settings')
     $settings = Get-ExLicSettings
-    $owned = @('groupId', 'groupName', 'skuId', 'skuPartNumber', 'monitorIntervalMinutes')
+    $owned = @('groupId', 'groupName', 'skuId', 'skuPartNumber', 'monitorIntervalMinutes', 'webServicePrincipalId')
     foreach ($k in $provided.Keys) {
         if (-not $existing -or $Reset -or $owned -contains $k) { $settings[$k] = $provided[$k] }
     }
@@ -1670,6 +1702,7 @@ function Test-ExLicHealth {
             if (-not @($g.assignedLicenses | Where-Object { $_.skuId -eq $s.skuId }).Count) { throw 'The managed group does not have the selected license assigned.' }
             $null = Get-ExLicSkus
             $null = @(Get-ExLicGroupMembers $s.groupId)
+            $null = @(Get-ExLicAppRoleAssignments $s.webServicePrincipalId)
             'ok'
         }
         exchange = {

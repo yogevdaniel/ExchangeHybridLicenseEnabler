@@ -40,9 +40,9 @@ BeforeAll {
     }
 
     function Add-FakeRequest {
-        param([string]$Type, [hashtable]$Payload, [string]$Role = 'Admin', [string]$By = 'admin@contoso.test')
+        param([string]$Type, [hashtable]$Payload, [string]$Role = 'Admin', [string]$By = 'admin@contoso.test', [string]$ById = "$($Role.ToLower())-oid")
         $key = '{0:D20}' -f ($global:F.Seq++)
-        $request = @{ type = $Type; payload = $Payload; requestedBy = $By; requestedByRole = $Role; status = 'Pending' }
+        $request = @{ type = $Type; payload = $Payload; requestedBy = $By; requestedById = $ById; requestedByRole = $Role; status = 'Pending' }
         $row = InModuleScope ExLic.Engine -Parameters @{ k = $key; r = $request } { param($k, $r) ConvertTo-ExLicRow 'req' $k $r @{ status = 'Pending' } }
         $global:F.Tables["requests|req|$key"] = $row
         "requests|req|$key"
@@ -63,7 +63,7 @@ BeforeAll {
         InModuleScope ExLic.Engine -Parameters @{ o = $Overrides } {
             param($o)
             $s = Get-ExLicDefaultSettings
-            $s.groupId = $global:F.Group; $s.skuId = $global:F.SkuE5; $s.skuPartNumber = 'E5'
+            $s.groupId = $global:F.Group; $s.skuId = $global:F.SkuE5; $s.skuPartNumber = 'E5'; $s.webServicePrincipalId = 'websp'
             foreach ($k in $o.Keys) { $s[$k] = $o[$k] }
             Save-ExLicSettings $s
         }
@@ -136,6 +136,24 @@ Describe 'Engine scenarios' {
             $u.mbx.previousType = 'None'; $u.mbx.softDeleted = $false
         }
         Set-FakeSettings
+        Mock -ModuleName ExLic.Engine Get-ExLicAppRoleAssignments {
+            [pscustomobject]@{ appRoleId = 'b4a1c2d3-3333-4c6e-9a01-5f2e8d7c6b03'; principalId = 'admin-oid'; principalType = 'User' }
+            [pscustomobject]@{ appRoleId = 'b4a1c2d3-3333-4c6e-9a01-5f2e8d7c6b03'; principalId = 'admins-group'; principalType = 'Group' }
+        }
+        Mock -ModuleName ExLic.Engine Get-ExLicDirectGroups { if ($UserId -eq 'member-oid') { 'admins-group' } }
+    }
+
+    It 'S2: refuses an Admin action when the requester is not an app Admin' {
+        $req = Add-FakeRequest -Type Resume -Payload @{} -Role Admin -ById 'someone-else'
+        Invoke-Run ProcessRequests
+        (Get-FakeResult $req).status | Should -Be 'Failed'
+        (Get-FakeResult $req).result.error | Should -Match 'Admin'
+    }
+
+    It 'S2: accepts an Admin assigned through a group' {
+        $req = Add-FakeRequest -Type Resume -Payload @{} -Role Admin -ById 'member-oid'
+        Invoke-Run ProcessRequests
+        (Get-FakeResult $req).status | Should -Be 'Done'
     }
 
     It '1. adds a healthy hybrid user and marks it Protected after the observation window' {

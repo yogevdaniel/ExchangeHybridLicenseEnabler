@@ -15,7 +15,7 @@ $script:AppRoles = @(
     @{ id = 'b4a1c2d3-2222-4c6e-9a01-5f2e8d7c6b02'; value = 'Operator'; displayName = 'Operator'; description = 'Choose users, run preflight and actions.' }
     @{ id = 'b4a1c2d3-3333-4c6e-9a01-5f2e8d7c6b03'; value = 'Admin'; displayName = 'Admin'; description = 'Approve deletions and change settings.' }
 )
-$script:EngineGraphRoles = @('User.Read.All', 'GroupMember.Read.All', 'Organization.Read.All')
+$script:EngineGraphRoles = @('User.Read.All', 'GroupMember.Read.All', 'Organization.Read.All', 'Application.Read.All')
 $script:WebGraphRoles = @('User.Read.All', 'GroupMember.Read.All')
 $script:MailboxPlanNames = @(
     'EXCHANGE_S_STANDARD', 'EXCHANGE_S_ENTERPRISE', 'EXCHANGE_S_DESKLESS', 'EXCHANGE_S_ESSENTIALS',
@@ -1014,6 +1014,7 @@ function Invoke-ExLicDeployment {
         Invoke-ExLicWithSetupRunbook -AutomationId $automationId -Action {
             $settings = @{
                 groupId = $groupId; groupName = $answers.managedGroupName; skuId = $answers.skuId; skuPartNumber = $answers.skuPartNumber
+                webServicePrincipalId = $manifest.appServicePrincipalId
                 mode = $answers.mode; batchSize = $answers.batchSize; maxPerDay = $answers.maxPerDay
                 monitorIntervalMinutes = $answers.monitorIntervalMinutes; observationHours = $answers.observationHours
                 circuitBreakerThreshold = $answers.circuitBreakerThreshold
