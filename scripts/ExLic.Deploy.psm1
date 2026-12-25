@@ -390,7 +390,7 @@ function Read-ExLicAnswers {
     $a.monitorIntervalMinutes = [int](Read-ExLicValue -Name 'monitorIntervalMinutes' -Prompt 'Engine run interval in minutes (15, 30 or 60)' -Default (& $pick 'monitorIntervalMinutes' 30) -Validate { param($v) $v -in '15', '30', '60' })
     $a.mode = Read-ExLicValue -Name 'mode' -Prompt 'Remediation mode (Auto, ApprovalRequired, ReportOnly)' -Default (& $pick 'mode' 'Auto') -Validate { param($v) $v -cin 'Auto', 'ApprovalRequired', 'ReportOnly' }
     $a.observationHours = [int](Read-ExLicValue -Name 'observationHours' -Prompt 'Observation window for new users (hours)' -Default (& $pick 'observationHours' 72) -Validate { param($v) & $int $v 1 720 })
-    $a.circuitBreakerThreshold = [int](Read-ExLicValue -Name 'circuitBreakerThreshold' -Prompt 'Circuit breaker: pause when more than N duplicates appear in one run' -Default (& $pick 'circuitBreakerThreshold' 3) -Validate { param($v) & $int $v 0 1000 })
+    $a.circuitBreakerThreshold = [int](Read-ExLicValue -Name 'circuitBreakerThreshold' -Prompt 'Circuit breaker: pause when more than N new cloud mailboxes appear within 24 hours' -Default (& $pick 'circuitBreakerThreshold' 3) -Validate { param($v) & $int $v 0 1000 })
     $a.appServiceSku = Read-ExLicValue -Name 'appServiceSku' -Prompt 'App Service plan SKU (B1, B2, S1, P0v3)' -Default (& $pick 'appServiceSku' 'B1') -Validate { param($v) $v -cin 'B1', 'B2', 'S1', 'P0v3' }
     $adminDefault = if ($previous.webAdminUpn) { $previous.webAdminUpn } else { $SignedIn.upn }
     $a.webAdminUpn = Read-ExLicValue -Name 'webAdminUpn' -Prompt 'First web app Admin (user principal name)' -Default $adminDefault -Validate { param($v) $v -match '^[^@\s]+@[^@\s]+$' } -ErrorText 'Enter a user principal name.'

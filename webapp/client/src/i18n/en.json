@@ -546,7 +546,7 @@
     "observationHint": "How long a new member is watched before it counts as protected.",
     "protectedIntervalHours": "Protected users check interval (hours)",
     "circuitBreakerThreshold": "Circuit breaker threshold",
-    "circuitBreakerHint": "Pause additions when more than this many duplicates are found in one run.",
+    "circuitBreakerHint": "Pause additions and automatic deletions when more than this many new cloud mailboxes appear within 24 hours.",
     "remediationTimeoutHours": "Remediation timeout (hours)",
     "treatOrgRetentionAsHold": "Treat organization retention policies as a hold",
     "appearance": "Default appearance",

@@ -530,6 +530,109 @@ Describe 'Engine scenarios' {
         $global:F.Removed.Count | Should -Be 5
     }
 
+    It 'E3: a tripped breaker survives a job that dies before saving the run status' {
+        $ids = 'a', 'b', 'c', 'd', 'e'
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = $ids } | Out-Null
+        Invoke-Run AddBatch
+        foreach ($id in $ids) { Set-FakeDuplicate $id }
+        $global:F.Killed = $true
+        Mock -ModuleName ExLic.Engine Invoke-ExLicRemediation { } -ParameterFilter { $global:F.Killed }
+        Mock -ModuleName ExLic.Engine Update-ExLicStatus { } -ParameterFilter { $global:F.Killed }
+        Invoke-Run Monitor
+        $global:F.Killed = $false
+        Invoke-Run
+        $global:F.Removed | Should -BeNullOrEmpty
+        (InModuleScope ExLic.Engine { Get-ExLicStatus }).paused | Should -BeTrue
+    }
+
+    It 'E3: counts additions of a killed job toward the daily maximum' {
+        Set-FakeSettings @{ batchSize = 2; maxPerDay = 2 }
+        $ids = 'a', 'b', 'c', 'd'
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = $ids } | Out-Null
+        $global:F.Killed = $true
+        Mock -ModuleName ExLic.Engine Update-ExLicStatus { } -ParameterFilter { $global:F.Killed }
+        Invoke-Run AddBatch
+        $global:F.Killed = $false
+        Invoke-Run AddBatch
+        $global:F.Added.Count | Should -Be 2
+    }
+
+    Context 'circuit breaker and deletion caps' {
+        BeforeEach {
+            $script:ids = 'a', 'b', 'c', 'd', 'e', 'f', 'g'
+            foreach ($id in $script:ids) { $null = New-FakeUser -Id $id }
+            Add-FakeRequest -Type Queue -Payload @{ ids = $script:ids } | Out-Null
+            Invoke-Run AddBatch
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+        }
+
+        It 'E4: counts new mailboxes that already hold mail' {
+            foreach ($id in 'a', 'b', 'c', 'd') { Set-FakeDuplicate $id; $global:F.Users[$id].content.hasUserContent = $true }
+            Invoke-Run
+            (InModuleScope ExLic.Engine { Get-ExLicStatus }).paused | Should -BeTrue
+        }
+
+        It 'E4: counts duplicates across runs within 24 hours' {
+            foreach ($id in 'a', 'b', 'c') { Set-FakeDuplicate $id }
+            Invoke-Run
+            $global:F.Removed.Count | Should -Be 3
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+            foreach ($id in 'd', 'e', 'f') { Set-FakeDuplicate $id }
+            Invoke-Run
+            $global:F.Removed.Count | Should -Be 3
+            (InModuleScope ExLic.Engine { Get-ExLicStatus }).paused | Should -BeTrue
+        }
+
+        It 'E4: forgets detections older than 24 hours' {
+            foreach ($id in 'a', 'b', 'c') { Set-FakeDuplicate $id }
+            Invoke-Run
+            $global:F.Now = $global:F.Now.AddHours(25)
+            Set-FakeDuplicate 'd'
+            Invoke-Run
+            (InModuleScope ExLic.Engine { Get-ExLicStatus }).paused | Should -BeFalse
+            $global:F.Removed.Count | Should -Be 4
+        }
+
+        It 'E4: pauses instead of deleting a backlog when the mode changes to Auto' {
+            Set-FakeSettings @{ mode = 'ReportOnly' }
+            foreach ($id in 'a', 'b', 'c', 'd', 'e') { Set-FakeDuplicate $id }
+            Invoke-Run
+            Add-FakeRequest -Type Resume -Payload @{} | Out-Null
+            Invoke-Run
+            $global:F.Now = $global:F.Now.AddHours(25)
+            Add-FakeRequest -Type Settings -Payload @{ mode = 'Auto' } | Out-Null
+            Invoke-Run
+            $global:F.Removed | Should -BeNullOrEmpty
+            (InModuleScope ExLic.Engine { Get-ExLicStatus }).paused | Should -BeTrue
+        }
+
+        It 'E4: deletes at most 5 per run' {
+            Set-FakeSettings @{ circuitBreakerThreshold = 100 }
+            foreach ($id in $script:ids) { Set-FakeDuplicate $id }
+            Invoke-Run
+            $global:F.Removed.Count | Should -Be 5
+            $global:F.Now = $global:F.Now.AddMinutes(30)
+            Invoke-Run
+            $global:F.Removed.Count | Should -Be 7
+        }
+
+        It 'E4: stops after 20 automatic deletions in 24 hours' {
+            InModuleScope ExLic.Engine {
+                $status = Get-ExLicStatus
+                $status.deletions = @(1..20 | ForEach-Object { $global:F.Now.AddHours(-1).ToString('o') })
+                Save-ExLicStatus $status
+            }
+            Set-FakeDuplicate 'a'
+            Invoke-Run
+            $global:F.Removed | Should -BeNullOrEmpty
+            $global:F.Now = $global:F.Now.AddHours(24)
+            Invoke-Run
+            $global:F.Removed | Should -Be @('a')
+        }
+    }
+
     It '12. rejects Admin requests from non-Admins inside the engine as well' {
         $null = New-FakeUser -Id 'x'
         $req = Add-FakeRequest -Type Settings -Payload @{ mode = 'ReportOnly' } -Role Operator

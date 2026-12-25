@@ -12,6 +12,7 @@ $script:Ctx = @{
     OrgConfig          = $null
     MigrationUsers     = $null
     LockETag           = $null
+    RunDeletions       = 0
 }
 
 # Service plans that provision a mailbox. Foundation, Analytics and Archive plans do not.
@@ -88,6 +89,11 @@ $script:ReasonText = @{
 
 # A deletion must start within this time after an Admin approves it.
 $script:ApprovalLifetimeHours = 24
+
+# Circuit breaker window and caps on automatic deletions.
+$script:BreakerWindowHours = 24
+$script:MaxDeletionsPerRun = 5
+$script:MaxDeletionsPerDay = 20
 
 function New-ExLicReason {
     param([Parameter(Mandatory)][string]$Code, [object[]]$Arguments = @())
@@ -806,11 +812,41 @@ function Invoke-ExLicPreflightCheck {
 
 #endregion
 
+#region Circuit breaker
+
+function Get-ExLicRecentTimes {
+    param([object[]]$Times, [datetime]$Since)
+    @($Times | Where-Object { $_ -and ([datetime]$_).ToUniversalTime() -gt $Since })
+}
+
+function Suspend-ExLicChanges {
+    <# Saved at once, so a job that dies later cannot lose the pause. #>
+    param($Status, [string]$Reason)
+    $Status.paused = $true; $Status.pauseReason = $Reason; $Status.pausedUtc = (Get-ExLicNow).ToString('o')
+    Save-ExLicStatus $Status
+    Write-ExLicAudit -Action 'CircuitBreakerTripped' -Target @{} -Details $Reason
+}
+
+function Test-ExLicBreaker {
+    <# Derived from the saved user rows: new cloud mailboxes of any content within the window, since the last resume. #>
+    param($Settings, $Status, [object[]]$Records)
+    if ($Status.paused) { return }
+    if ($null -eq $Records) { $Records = @(Get-ExLicUserStates) }
+    $since = (Get-ExLicNow).AddHours(-$script:BreakerWindowHours)
+    if ($Status.breakerResetUtc -and ([datetime]$Status.breakerResetUtc).ToUniversalTime() -gt $since) { $since = ([datetime]$Status.breakerResetUtc).ToUniversalTime() }
+    $count = @($Records | ForEach-Object { Get-ExLicRecentTimes $_.detections $since }).Count
+    if ($count -le [int]$Settings.circuitBreakerThreshold) { return }
+    Suspend-ExLicChanges $Status "$count new cloud mailboxes appeared within $($script:BreakerWindowHours) hours (threshold $($Settings.circuitBreakerThreshold))."
+}
+
+#endregion
+
 #region Additions
 
 function Invoke-ExLicAddBatch {
     param($Settings, $Status, [switch]$Force)
     $now = Get-ExLicNow
+    Test-ExLicBreaker -Settings $Settings -Status $Status
     if ($Status.paused) { Write-Output 'Additions are paused by the circuit breaker.'; return }
     if (-not $Force -and -not (Test-ExLicBatchDue -Settings $Settings -NowUtc $now -LastBatchDate $Status.lastBatchDate)) { return }
     $today = Get-ExLicLocalDate -Settings $Settings -NowUtc $now
@@ -840,13 +876,17 @@ function Invoke-ExLicAddBatch {
         $record.baselineExchangeGuid = $check.exchangeGuid
         $record.exchangeGuid = $check.exchangeGuid
         $record.recipientType = $check.recipientType
+        $record.classification = ''; $record.detectedGuid = ''
         Save-ExLicUserState $record
-        Add-ExLicGroupMember -GroupId $Settings.groupId -UserId $record.id
+        # Count the seat before the change, so a job that dies afterwards cannot exceed the daily maximum.
+        $Status.addedToday = [int]$Status.addedToday + 1
+        Save-ExLicStatus $Status
+        try { Add-ExLicGroupMember -GroupId $Settings.groupId -UserId $record.id }
+        catch { $Status.addedToday = [int]$Status.addedToday - 1; Save-ExLicStatus $Status; throw }
         $record.state = 'Added'; $record.addedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
         Save-ExLicUserState $record
         Write-ExLicAudit -Action 'AddedToGroup' -Target $record -After @{ state = 'Added'; baselineExchangeGuid = $check.exchangeGuid; groupId = $Settings.groupId }
         $added++
-        $Status.addedToday = [int]$Status.addedToday + 1
     }
     Write-Output "Added $added user(s) to the managed group."
 }
@@ -889,7 +929,6 @@ function Invoke-ExLicMonitor {
         Write-ExLicAudit -Action 'RemovedFromGroupExternally' -Target $r -Before @{ state = $before } -After @{ state = 'Removed' }
     }
 
-    $detected = [System.Collections.Generic.List[object]]::new()
     foreach ($m in $members) {
         $record = $records[[string]$m.id]
         if ($record -and $m.userPrincipalName -and $record.upn -ne $m.userPrincipalName) {
@@ -899,8 +938,9 @@ function Invoke-ExLicMonitor {
             # A queued user with a saved baseline was added by a run that stopped before recording it.
             $source = if ($record -and $record.state -eq 'Queued' -and $record.baselineExchangeGuid) { 'App' } else { 'Outside' }
             $previous = $record.state
-            if (-not $record) { $record = New-ExLicUserRecord -User $m -State 'Added' -Source $source }
+            if (-not $record) { $record = New-ExLicUserRecord -User $m -State 'Added' -Source $source; $records[[string]$m.id] = $record }
             $record.state = 'Added'; $record.source = $source; $record.addedUtc = $now.ToString('o'); $record.removedByEngine = $false
+            $record.classification = ''; $record.detectedGuid = ''
             if ($source -eq 'Outside') {
                 $record.reasons = @((New-ExLicReason AddedOutside))
                 Write-ExLicAudit -Action 'DetectedOutsideAddition' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; source = $source }
@@ -932,6 +972,7 @@ function Invoke-ExLicMonitor {
 
         switch ($result.classification) {
             'NoMailbox' {
+                $record.detectedGuid = ''
                 if ($record.state -in 'Duplicate', 'NeedsReview') {
                     $record.state = 'Added'; $record.classification = ''; $record.reasons = @()
                     Write-ExLicAudit -Action 'MailboxNoLongerPresent' -Target $record -Before $before -After @{ state = 'Added' }
@@ -953,6 +994,14 @@ function Invoke-ExLicMonitor {
                 $record.evidence = New-ExLicEvidence -Facts $facts -Record $record
                 $record.reasons = @($result.reasons)
                 $isNew = $record.classification -ne $result.classification
+                # A new cloud mailbox, whatever its content, counts toward the circuit breaker.
+                $guid = [string]$facts.mailbox.exchangeGuid
+                $newMailbox = if ($record.detectedGuid) { $record.detectedGuid -ne $guid } else { $record.classification -notin 'Duplicate', 'Uncertain' }
+                if ($newMailbox) {
+                    $record.detectedUtc = $now.ToString('o')
+                    $record.detections = @(Get-ExLicRecentTimes $record.detections $now.AddHours(-2 * $script:BreakerWindowHours)) + $record.detectedUtc
+                }
+                $record.detectedGuid = $guid
                 $record.classification = $result.classification
                 if ($result.classification -eq 'Duplicate') {
                     if ($Settings.mode -eq 'ApprovalRequired') {
@@ -960,24 +1009,20 @@ function Invoke-ExLicMonitor {
                     } else {
                         $record.state = 'Duplicate'
                     }
-                    if ($isNew) { $detected.Add($record) }
                 } else {
                     $record.state = 'NeedsReview'
                 }
                 if ($isNew) {
                     Write-ExLicAudit -Action "Classified$($result.classification)" -Target $record -Before $before -After @{ state = $record.state; evidence = $record.evidence } -Details ($result.reasons.message -join ' ')
                 }
+                Save-ExLicUserState $record
+                if ($newMailbox) { Test-ExLicBreaker -Settings $Settings -Status $Status -Records @($records.Values) }
             }
         }
         Save-ExLicUserState $record
     }
 
-    if ($detected.Count -gt [int]$Settings.circuitBreakerThreshold -and -not $Status.paused) {
-        $Status.paused = $true
-        $Status.pauseReason = "$($detected.Count) duplicate mailboxes detected in one run (threshold $($Settings.circuitBreakerThreshold))."
-        $Status.pausedUtc = $now.ToString('o')
-        Write-ExLicAudit -Action 'CircuitBreakerTripped' -Target @{} -Result 'Success' -Details $Status.pauseReason
-    }
+    Test-ExLicBreaker -Settings $Settings -Status $Status -Records @($records.Values)
 }
 
 function New-ExLicEvidence {
@@ -1157,7 +1202,9 @@ function Invoke-ExLicRemediationStep {
 function Invoke-ExLicRemediation {
     <# Phase 2: start or resume the state machine for duplicates and approved deletions. #>
     param($Settings, $Status)
-    $records = @(Get-ExLicUserStates | Where-Object { $_.remediationStep -or $_.state -eq 'Duplicate' })
+    $all = @(Get-ExLicUserStates)
+    Test-ExLicBreaker -Settings $Settings -Status $Status -Records $all
+    $records = @($all | Where-Object { $_.remediationStep -or $_.state -eq 'Duplicate' })
     foreach ($record in $records) {
         $approved = [bool]$record.approvedBy
         if ($approved -and $record.remediationStep -in $null, '', 'Evidence', 'RemoveFromGroup') {
@@ -1168,6 +1215,14 @@ function Invoke-ExLicRemediation {
             }
         }
         if (-not $approved -and ($Settings.mode -ne 'Auto' -or $Status.paused)) { continue }
+        if (-not $approved -and -not $record.remediationStep) {
+            # Caps on automatic deletions; the rest of a backlog waits for a later run.
+            $today = @(Get-ExLicRecentTimes $Status.deletions (Get-ExLicNow).AddHours(-24))
+            if ($script:Ctx.RunDeletions -ge $script:MaxDeletionsPerRun -or $today.Count -ge $script:MaxDeletionsPerDay) { continue }
+            $Status.deletions = @($today) + (Get-ExLicNow).ToString('o')
+            $script:Ctx.RunDeletions++
+            Save-ExLicStatus $Status
+        }
         Update-ExLicLock
         try {
             $current = Get-ExLicDirectoryUser -Id $record.id
@@ -1325,14 +1380,24 @@ function Invoke-ExLicRequest {
             }
             $invalid = Test-ExLicSettings $new
             if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }
+            $modeBefore = $Settings.mode
             Save-ExLicSettings $new
             foreach ($k in $new.Keys) { $Settings[$k] = $new[$k] }
             Write-ExLicAudit -Action 'SettingsChanged' -Target @{} -Before $p.previous -After $p @actor
+            if ($new.mode -eq 'Auto' -and $modeBefore -ne 'Auto' -and -not $Status.paused) {
+                # Switching to Auto must not silently delete a backlog larger than the breaker allows.
+                $backlog = @(Get-ExLicUserStates | Where-Object { $_.classification -eq 'Duplicate' -and $_.state -in 'Duplicate', 'NeedsReview' -and -not $_.approvedBy })
+                if ($backlog.Count -gt [int]$new.circuitBreakerThreshold) {
+                    Suspend-ExLicChanges $Status "$($backlog.Count) duplicate mailboxes were waiting when the mode changed to Auto. Review them, then resume to delete them."
+                }
+            }
             return @{ ok = $true }
         }
         'Resume' {
             $before = @{ paused = $Status.paused; reason = $Status.pauseReason }
             $Status.paused = $false; $Status.pauseReason = ''
+            $Status.breakerResetUtc = (Get-ExLicNow).ToString('o')
+            Save-ExLicStatus $Status
             Write-ExLicAudit -Action 'CircuitBreakerReset' -Target @{} -Before $before -After @{ paused = $false } @actor
             return @{ ok = $true }
         }
@@ -1407,6 +1472,7 @@ function Invoke-ExLicRun {
     <# One engine run. Every action first handles pending web requests. #>
     param([ValidateSet('Scheduled', 'ProcessRequests', 'Preflight', 'AddBatch', 'Monitor', 'Remediate')][string]$Action = 'Scheduled')
     if (-not (Enter-ExLicLock)) { Write-Warning 'Another run holds the lock; nothing was done.'; return }
+    $script:Ctx.RunDeletions = 0
     $settings = $null; $status = $null
     try {
         $settings = Get-ExLicSettings

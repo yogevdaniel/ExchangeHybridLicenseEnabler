@@ -546,7 +546,7 @@
     "observationHint": "כמה זמן חבר חדש בקבוצה נמצא בתצפית לפני שהוא נחשב מוגן.",
     "protectedIntervalHours": "תדירות בדיקת משתמשים מוגנים (שעות)",
     "circuitBreakerThreshold": "סף מפסק הבטיחות",
-    "circuitBreakerHint": "השהיית ההוספות כאשר בהרצה אחת נמצאות יותר כפילויות מהסף.",
+    "circuitBreakerHint": "השהיית ההוספות והמחיקות האוטומטיות כאשר בתוך 24 שעות מופיעות יותר תיבות ענן חדשות מהסף.",
     "remediationTimeoutHours": "זמן קצוב לתיקון (שעות)",
     "treatOrgRetentionAsHold": "להתייחס למדיניות שמירה ארגונית כהשהיה (Hold)",
     "appearance": "מראה ברירת מחדל",
