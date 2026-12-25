@@ -422,6 +422,9 @@ Permissions granted:
                    Contributor on the 'requests' table only; Automation Job Operator and Runbook Operator.
   Web app users:   app roles Reader, Operator, Admin (assignment required). $($Answers.webAdminUpn) becomes Admin.
   License:         $($Answers.skuPartNumber) is assigned to the managed group.
+
+If the scoped group role or the custom Exchange role cannot be created, setup stops unless you approve the
+broader alternative: GroupMember.ReadWrite.All (all groups) or Exchange Recipient Administrator (all recipients).
 "@
 }
 
@@ -516,6 +519,22 @@ function New-ExLicGroupIfNeeded {
     $g.id
 }
 
+function Set-ExLicManagedGroup {
+    <# On a group change, the removal bookkeeping must describe the new group, not the old one. #>
+    param($Answers, $Manifest)
+    $previous = $Manifest.groupId
+    $createdBefore = $Manifest.createdGroup
+    $Manifest.createdGroup = $false
+    $groupId = New-ExLicGroupIfNeeded -Answers $Answers -Manifest $Manifest
+    if ($previous -and $previous -ne $groupId) {
+        $Manifest.addedGroupLicense = $false
+        $Manifest.Remove('licenseSkuId')
+        Write-ExLicLog "The managed group changed. The previous group $previous keeps its license and members, and the engine no longer manages it." Warn
+    } elseif ($createdBefore) { $Manifest.createdGroup = $true }
+    $Manifest.groupId = $groupId
+    $groupId
+}
+
 function Set-ExLicWebApplication {
     param($Answers, $Manifest)
     $name = "ExLic-$($Answers.namePrefix)-web"
@@ -564,10 +583,32 @@ function Set-ExLicWebApplication {
     $app.appId
 }
 
+function Confirm-ExLicBroadPermission {
+    <# A fallback grants more than documented, so it needs its own approval even in unattended runs. #>
+    param([string]$Name, [string]$What)
+    if ("$($script:Run.Params[$Name])" -eq 'True') { Write-ExLicLog "$What Approved by $Name." Warn; return }
+    if (Test-ExLicUnattended) { throw "$What To approve it, set $Name to true in the parameter file." }
+    Write-ExLicLog $What Warn
+    if ((Read-Host 'Grant it anyway? [y/N]') -notmatch '^(y|yes)$') { throw "Cancelled: $Name was not approved." }
+}
+
+function Remove-ExLicAppRole {
+    param([string]$PrincipalId, [string]$ResourceAppId, [string]$Role)
+    $resource = Invoke-ExLicGraph -Path "servicePrincipals(appId='$ResourceAppId')?`$select=id,appRoles"
+    $roleId = ($resource.appRoles | Where-Object { $_.value -eq $Role }).id
+    $assigned = @((Invoke-ExLicGraph -Path "servicePrincipals/$PrincipalId/appRoleAssignments").value |
+            Where-Object { $_.appRoleId -eq $roleId -and $_.resourceId -eq $resource.id })
+    foreach ($a in $assigned) {
+        Invoke-ExLicGraph -Method DELETE -Path "servicePrincipals/$PrincipalId/appRoleAssignments/$($a.id)"
+        Write-ExLicLog "Removed $Role" Success
+    }
+}
+
 function Set-ExLicGroupPermission {
     <# Preferred: Groups Administrator limited to an administrative unit that contains only the managed group. #>
     param($Answers, $Manifest, [string]$PrincipalId, [string]$GroupId)
     if ($script:Run.Params['groupPermission'] -ne 'GraphAppRole') {
+        $scoped = $false
         try {
             $auName = "ExLic-$($Answers.namePrefix)"
             $au = @((Invoke-ExLicGraph -Path "directory/administrativeUnits?`$filter=displayName eq '$auName'").value) | Select-Object -First 1
@@ -578,9 +619,15 @@ function Set-ExLicGroupPermission {
             }
             $Manifest.administrativeUnitId = $au.id
             Invoke-ExLicRetry -What 'administrative unit membership' {
-                $members = @((Invoke-ExLicGraph -Path "directory/administrativeUnits/$($au.id)/members?`$select=id").value)
-                if ($members | Where-Object { $_.id -ne $GroupId }) { throw "Administrative unit $auName contains other objects." }
-                if (-not $members.Count) { Invoke-ExLicGraph -Method POST -Path "directory/administrativeUnits/$($au.id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/groups/$GroupId" } }
+                $members = @((Invoke-ExLicGraph -Path "directory/administrativeUnits/$($au.id)/members?`$select=id").value | Where-Object { $_ })
+                $others = @($members | Where-Object { $_.id -ne $GroupId })
+                if ($others.Count -and $au.description -ne $script:AuDescription) { throw "Administrative unit $auName contains other objects." }
+                foreach ($o in $others) {
+                    # Our own unit, so anything else is a previously managed group.
+                    Invoke-ExLicGraph -Method DELETE -Path "directory/administrativeUnits/$($au.id)/members/$($o.id)/`$ref"
+                    Write-ExLicLog "Removed $($o.id) from administrative unit $auName."
+                }
+                if ($members.Count -eq $others.Count) { Invoke-ExLicGraph -Method POST -Path "directory/administrativeUnits/$($au.id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/groups/$GroupId" } }
             } | Out-Null
             Invoke-ExLicRetry -What 'scoped role assignment' {
                 $existing = @((Invoke-ExLicGraph -Path "roleManagement/directory/roleAssignments?`$filter=principalId eq '$PrincipalId'").value)
@@ -588,15 +635,49 @@ function Set-ExLicGroupPermission {
                 if (-not $hit) { $hit = Invoke-ExLicGraph -Method POST -Path 'roleManagement/directory/roleAssignments' -Body @{ principalId = $PrincipalId; roleDefinitionId = $script:GroupsAdminRole; directoryScopeId = "/administrativeUnits/$($au.id)" } }
                 $Manifest.directoryRoleAssignmentIds = @($Manifest.directoryRoleAssignmentIds) + @($hit.id) | Where-Object { $_ } | Select-Object -Unique
             } | Out-Null
+            $scoped = $true
+        } catch {
+            $what = "Scoped role assignment failed ($($_.Exception.Message)). The alternative, GroupMember.ReadWrite.All, lets the engine change the members of any group."
+            # An upgrade that already holds it grants nothing new.
+            if ($Manifest.groupPermission -eq 'GraphAppRole') { Write-ExLicLog $what Warn } else { Confirm-ExLicBroadPermission -Name 'allowBroadGroupPermission' -What $what }
+        }
+        if ($scoped) {
+            Remove-ExLicAppRole -PrincipalId $PrincipalId -ResourceAppId $script:GraphAppId -Role 'GroupMember.ReadWrite.All'
             $Manifest.groupPermission = 'AdministrativeUnit'
             Write-ExLicLog 'Engine may manage members of the managed group only (scoped Groups Administrator).' Success
             return
-        } catch {
-            Write-ExLicLog "Scoped role assignment failed ($($_.Exception.Message)). Falling back to GroupMember.ReadWrite.All." Warn
         }
     }
     Set-ExLicAppRole -PrincipalId $PrincipalId -ResourceAppId $script:GraphAppId -Roles @('GroupMember.ReadWrite.All')
     $Manifest.groupPermission = 'GraphAppRole'
+}
+
+function Set-ExLicExchangePermission {
+    param([string]$Prefix, $Manifest, [string]$EngineId, [string]$EngineAppId)
+    $hadFallback = $Manifest.exchange.fallback
+    try {
+        $Manifest.exchange = Invoke-ExLicRetry -What 'Exchange service principal' -Attempts 4 -Seconds 30 {
+            Invoke-ExLicExchangeSetup -Mode Install -Prefix $Prefix -AppId $EngineAppId -ObjectId $EngineId
+        }
+    } catch {
+        # A sign-in or local client problem, or a role that cannot be restricted, is not solved by broader rights.
+        if ($_.Exception.Message -match 'documented permissions' -or (-not $hadFallback -and $_.Exception.Message -match 'failed \(connect\)|Access to the path')) { throw }
+        $what = "Custom Exchange role group failed ($($_.Exception.Message)). The alternative, Exchange Recipient Administrator, can manage every recipient in the organization."
+        if ($hadFallback) { Write-ExLicLog $what Warn } else { Confirm-ExLicBroadPermission -Name 'allowBroadExchangeRole' -What $what }
+        $hit = Get-ExLicExchangeAdminAssignment -PrincipalId $EngineId
+        if (-not $hit) { $hit = Invoke-ExLicGraph -Method POST -Path 'roleManagement/directory/roleAssignments' -Body @{ principalId = $EngineId; roleDefinitionId = $script:ExchangeRecipientAdminRole; directoryScopeId = '/' } }
+        $Manifest.directoryRoleAssignmentIds = @($Manifest.directoryRoleAssignmentIds) + @($hit.id) | Select-Object -Unique
+        $Manifest.exchange = @{ fallback = 'ExchangeRecipientAdministrator' }
+    }
+    if ($hadFallback -and -not $Manifest.exchange.fallback) {
+        # The least-privilege role group works now, so withdraw the broader role granted earlier.
+        $old = Get-ExLicExchangeAdminAssignment -PrincipalId $EngineId
+        if ($old) {
+            $null = Invoke-ExLicGraph -Method DELETE -Path "roleManagement/directory/roleAssignments/$($old.id)"
+            $Manifest.directoryRoleAssignmentIds = @($Manifest.directoryRoleAssignmentIds | Where-Object { $_ -ne $old.id })
+            Write-ExLicLog 'Removed the Exchange Recipient Administrator fallback role.' Success
+        }
+    }
 }
 
 function Invoke-ExLicExchangeSetup {
@@ -863,9 +944,8 @@ function Invoke-ExLicDeployment {
         Write-ExLicLog "Region $($answers.location) has capacity." Success
 
         Write-ExLicLog 'Managed group and web app registration' Step
-        $groupId = New-ExLicGroupIfNeeded -Answers $answers -Manifest $manifest
+        $groupId = Set-ExLicManagedGroup -Answers $answers -Manifest $manifest
         $answers.managedGroupId = $groupId
-        $manifest.groupId = $groupId
         $webClientId = Set-ExLicWebApplication -Answers $answers -Manifest $manifest
         $initialDomain = ($org.verifiedDomains | Where-Object isInitial).name
 
@@ -894,30 +974,7 @@ function Invoke-ExLicDeployment {
         Set-ExLicGroupPermission -Answers $answers -Manifest $manifest -PrincipalId $engineSp.id -GroupId $groupId
 
         Write-ExLicLog 'Exchange Online permissions' Step
-        $hadFallback = $manifest.exchange.fallback
-        try {
-            $manifest.exchange = Invoke-ExLicRetry -What 'Exchange service principal' -Attempts 4 -Seconds 30 {
-                Invoke-ExLicExchangeSetup -Mode Install -Prefix $answers.namePrefix -AppId $engineSp.appId -ObjectId $engineSp.id
-            }
-        } catch {
-            # A sign-in or local client problem is not solved by granting broader Exchange rights.
-            # An upgrade that already holds the fallback role grants nothing new, so it can continue.
-            if (-not $hadFallback -and $_.Exception.Message -match 'failed \(connect\)|Access to the path') { throw }
-            Write-ExLicLog "Custom Exchange role group failed ($($_.Exception.Message)). Falling back to the Exchange Recipient Administrator role." Warn
-            $hit = Get-ExLicExchangeAdminAssignment -PrincipalId $engineSp.id
-            if (-not $hit) { $hit = Invoke-ExLicGraph -Method POST -Path 'roleManagement/directory/roleAssignments' -Body @{ principalId = $engineSp.id; roleDefinitionId = $script:ExchangeRecipientAdminRole; directoryScopeId = '/' } }
-            $manifest.directoryRoleAssignmentIds = @($manifest.directoryRoleAssignmentIds) + @($hit.id) | Select-Object -Unique
-            $manifest.exchange = @{ fallback = 'ExchangeRecipientAdministrator' }
-        }
-        if ($hadFallback -and -not $manifest.exchange.fallback) {
-            # The least-privilege role group works now, so withdraw the broader role granted earlier.
-            $old = Get-ExLicExchangeAdminAssignment -PrincipalId $engineSp.id
-            if ($old) {
-                $null = Invoke-ExLicGraph -Method DELETE -Path "roleManagement/directory/roleAssignments/$($old.id)"
-                $manifest.directoryRoleAssignmentIds = @($manifest.directoryRoleAssignmentIds | Where-Object { $_ -ne $old.id })
-                Write-ExLicLog 'Removed the Exchange Recipient Administrator fallback role.' Success
-            }
-        }
+        Set-ExLicExchangePermission -Prefix $answers.namePrefix -Manifest $manifest -EngineId $engineSp.id -EngineAppId $engineSp.appId
 
         Write-ExLicLog 'Group license' Step
         $sku = (Invoke-ExLicGraph -Path 'subscribedSkus').value | Where-Object skuId -eq $answers.skuId

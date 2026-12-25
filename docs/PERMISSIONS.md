@@ -9,11 +9,11 @@ The deployment script lists these and asks for confirmation before granting them
 | Graph `User.Read.All` | Read sync status, usage location and license assignments. |
 | Graph `GroupMember.Read.All` | List managed group members. |
 | Graph `Organization.Read.All` | Read SKUs and free seats. |
-| `Groups Administrator` scoped to an administrative unit containing only the managed group | Add and remove members of that group only. Fallback: `GroupMember.ReadWrite.All` if the scoped assignment is not possible. |
+| `Groups Administrator` scoped to an administrative unit containing only the managed group | Add and remove members of that group only. Fallback: `GroupMember.ReadWrite.All` if the scoped assignment is not possible, only with approval (`allowBroadGroupPermission`); it is removed again once the scoped role works. Changing the managed group moves the administrative unit to the new group. |
 | `Exchange.ManageAsApp` | App-only Exchange Online PowerShell. |
 | Exchange `View-Only Recipients` | Recipient, mailbox, folder statistics, migration and delicensing reads. |
 | Exchange `View-Only Configuration` | Organization holds and delicensing setting. |
-| Custom role from `Mail Recipients` | Only `Set-User -PermanentlyClearPreviousMailboxInfo` and `Expedite-Delicensing`, verified and corrected on every deployment; deployment fails if it cannot be restricted. Fallback: Exchange Recipient Administrator. |
+| Custom role from `Mail Recipients` | Only `Set-User -PermanentlyClearPreviousMailboxInfo` and `Expedite-Delicensing`, verified and corrected on every deployment; deployment fails if it cannot be restricted. Fallback: Exchange Recipient Administrator, only with approval (`allowBroadExchangeRole`). |
 | Storage Table Data Contributor | State, audit and locks. |
 
 ## Web identity (App Service managed identity)

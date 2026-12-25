@@ -118,6 +118,70 @@ Describe 'D2: the custom Exchange role is verified on every run' {
     }
 }
 
+Describe 'D3: broader permissions need consent and are withdrawn' {
+    BeforeEach {
+        InModuleScope ExLic.Deploy { $script:Run.Options = @{ Force = $true }; $script:Run.Params = @{} }
+    }
+
+    It 'does not grant GroupMember.ReadWrite.All without consent' {
+        InModuleScope ExLic.Deploy {
+            Mock Write-ExLicLog {}
+            Mock Invoke-ExLicRetry { & $Action }
+            Mock Set-ExLicAppRole {}
+            Mock Invoke-ExLicGraph {
+                if ($Method -eq 'POST' -and $Path -like 'roleManagement*') { throw 'Insufficient license' }
+                if ($Path -like 'directory/administrativeUnits[?]*') { return @{ value = @(@{ id = 'au'; description = $script:AuDescription }) } }
+                if ($Path -like '*/members[?]*') { return @{ value = @(@{ id = 'g' }) } }
+                @{ value = @() }
+            }
+            { Set-ExLicGroupPermission -Answers @{ namePrefix = 'exlic' } -Manifest @{} -PrincipalId 'e' -GroupId 'g' } | Should -Throw '*allowBroadGroupPermission*'
+            Should -Invoke Set-ExLicAppRole -Times 0
+        }
+    }
+
+    It 'moves the administrative unit to a new group and withdraws the broad permission' {
+        InModuleScope ExLic.Deploy {
+            Mock Write-ExLicLog {}
+            Mock Invoke-ExLicRetry { & $Action }
+            $script:deleted = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-ExLicGraph {
+                if ($Method -eq 'DELETE') { $script:deleted.Add($Path); return }
+                if ($Path -like 'directory/administrativeUnits[?]*') { return @{ value = @(@{ id = 'au'; description = $script:AuDescription }) } }
+                if ($Path -like 'directory/administrativeUnits/au/members[?]*') { return @{ value = @(@{ id = 'old' }) } }
+                if ($Path -like 'servicePrincipals(appId=*') { return @{ id = 'graph'; appRoles = @(@{ id = 'r'; value = 'GroupMember.ReadWrite.All' }) } }
+                if ($Path -like '*/appRoleAssignments') { return @{ value = @(@{ id = 'a1'; appRoleId = 'r'; resourceId = 'graph' }) } }
+                if ($Method -eq 'POST') { return @{ id = 'ra' } }
+                @{ value = @() }
+            }
+            $manifest = @{ groupPermission = 'GraphAppRole' }
+            Set-ExLicGroupPermission -Answers @{ namePrefix = 'exlic' } -Manifest $manifest -PrincipalId 'e' -GroupId 'new'
+            $manifest.groupPermission | Should -Be 'AdministrativeUnit'
+            $script:deleted | Should -Contain 'directory/administrativeUnits/au/members/old/$ref'
+            $script:deleted | Should -Contain 'servicePrincipals/e/appRoleAssignments/a1'
+        }
+    }
+
+    It 'does not grant Exchange Recipient Administrator without consent' {
+        InModuleScope ExLic.Deploy {
+            Mock Write-ExLicLog {}
+            Mock Invoke-ExLicRetry { & $Action }
+            Mock Invoke-ExLicExchangeSetup { throw 'Exchange setup failed (rbac): no access' }
+            Mock Invoke-ExLicGraph { throw 'must not be called' }
+            { Set-ExLicExchangePermission -Prefix 'exlic' -Manifest @{} -EngineId 'e' -EngineAppId 'a' } | Should -Throw '*allowBroadExchangeRole*'
+        }
+    }
+
+    It 'does not carry removal bookkeeping over to a new group' {
+        InModuleScope ExLic.Deploy {
+            Mock Write-ExLicLog {}
+            $manifest = @{ groupId = 'old'; createdGroup = $true; addedGroupLicense = $true; licenseSkuId = 'e5' }
+            Set-ExLicManagedGroup -Answers @{ managedGroupId = 'new' } -Manifest $manifest | Should -Be 'new'
+            $manifest.createdGroup | Should -BeFalse
+            $manifest.addedGroupLicense | Should -BeFalse
+        }
+    }
+}
+
 Describe 'Upgrade defaults' {
     It 'offers the region of the existing resources, not of their resource group' {
         InModuleScope ExLic.Deploy {

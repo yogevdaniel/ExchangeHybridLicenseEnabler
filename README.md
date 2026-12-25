@@ -72,7 +72,7 @@ Start in `ReportOnly` or `ApprovalRequired` mode, and read the [disclaimer](#dis
 - PowerShell 7.4 or later on the admin machine. No Node, build tools or GitHub access needed.
 - Entra ID: Global Administrator, or Privileged Role Administrator + Exchange Administrator + (Cloud) Application Administrator + Groups Administrator + License Administrator.
 - Azure: Owner on the subscription (or resource group), or Contributor + User Access Administrator.
-- A license with a mailbox plan and free seats. Entra ID P1 for the scoped group permission (a fallback exists).
+- A license with a mailbox plan and free seats. Entra ID P1 for the scoped group permission (a broader fallback exists, and needs your approval).
 - Exchange hybrid with `msExchMailboxGuid` synced to Entra ID.
 
 ## Deploy
