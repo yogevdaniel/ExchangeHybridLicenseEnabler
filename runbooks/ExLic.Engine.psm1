@@ -95,6 +95,11 @@ $script:BreakerWindowHours = 24
 $script:MaxDeletionsPerRun = 5
 $script:MaxDeletionsPerDay = 20
 
+# Failures that clear up on their own: the user stays queued and is checked again later.
+$script:TemporaryReasons = @('CheckFailed', 'NoSeat')
+$script:RetryAfterMinutes = 60
+$script:MaxConsecutiveCheckFailures = 3
+
 function New-ExLicReason {
     param([Parameter(Mandatory)][string]$Code, [object[]]$Arguments = @())
     $text = $script:ReasonText[$Code]
@@ -843,6 +848,18 @@ function Test-ExLicBreaker {
 
 #region Additions
 
+function Test-ExLicTemporaryFailure {
+    param([object[]]$Reasons)
+    $Reasons.Count -gt 0 -and -not @($Reasons | Where-Object { $script:TemporaryReasons -notcontains $_.code }).Count
+}
+
+function Set-ExLicDeferred {
+    param($Record, [object[]]$Reasons)
+    $Record.reasons = @($Reasons); $Record.retryAfterUtc = (Get-ExLicNow).AddMinutes($script:RetryAfterMinutes).ToString('o')
+    Save-ExLicUserState $Record
+    Write-ExLicAudit -Action 'PreflightDeferred' -Target $Record -Result 'Skipped' -Details (($Reasons.message) -join ' ')
+}
+
 function Invoke-ExLicAddBatch {
     param($Settings, $Status, [switch]$Force)
     $now = Get-ExLicNow
@@ -854,14 +871,21 @@ function Invoke-ExLicAddBatch {
     $allowed = [math]::Min([int]$Settings.batchSize, [int]$Settings.maxPerDay - [int]$Status.addedToday)
     if (-not $Force) { $Status.lastBatchDate = $today }
     if ($allowed -le 0) { return }
-    $queued = @(Get-ExLicUserStates | Where-Object { $_.state -eq 'Queued' } | Sort-Object { $_.queuedUtc })
+    $queued = @(Get-ExLicUserStates | Where-Object { $_.state -eq 'Queued' -and (-not $_.retryAfterUtc -or ([datetime]$_.retryAfterUtc).ToUniversalTime() -le $now) } | Sort-Object { $_.queuedUtc })
     $added = 0
+    $failures = 0
     foreach ($record in $queued) {
         if ($added -ge $allowed) { break }
         Update-ExLicLock
         # Preflight runs again right before the add; the newly added users have not consumed seats yet.
         $check = Invoke-ExLicPreflightCheck -Id $record.id -Settings $Settings -State $record -SeatOffset $added
         if ($check.upn) { $record.upn = $check.upn }
+        if (-not $check.passed -and (Test-ExLicTemporaryFailure $check.reasons)) {
+            Set-ExLicDeferred -Record $record -Reasons $check.reasons
+            if ($check.reasons.code -contains 'NoSeat' -or ++$failures -ge $script:MaxConsecutiveCheckFailures) { break }
+            continue
+        }
+        $failures = 0
         if (-not $check.passed) {
             $before = $record.state
             $record.state = 'Blocked'; $record.reasons = @($check.reasons)
@@ -876,7 +900,7 @@ function Invoke-ExLicAddBatch {
         $record.baselineExchangeGuid = $check.exchangeGuid
         $record.exchangeGuid = $check.exchangeGuid
         $record.recipientType = $check.recipientType
-        $record.classification = ''; $record.detectedGuid = ''
+        $record.classification = ''; $record.detectedGuid = ''; $record.retryAfterUtc = ''
         Save-ExLicUserState $record
         # Count the seat before the change, so a job that dies afterwards cannot exceed the daily maximum.
         $Status.addedToday = [int]$Status.addedToday + 1
@@ -1269,7 +1293,7 @@ function Invoke-ExLicRequest {
                 if ($check.passed) { $offset++ }
                 $items += $check
                 # A failed user is marked Blocked so it shows up with its reason; users already in the rollout keep their state.
-                if (-not $check.passed -and $check.upn -and (-not $state -or $state.state -in 'Queued', 'Blocked', 'Removed')) {
+                if (-not $check.passed -and -not (Test-ExLicTemporaryFailure $check.reasons) -and $check.upn -and (-not $state -or $state.state -in 'Queued', 'Blocked', 'Removed')) {
                     if (-not $state) { $state = New-ExLicUserRecord -User ([pscustomobject]@{ id = $check.id; userPrincipalName = $check.upn; displayName = $check.displayName }) -State 'Blocked' }
                     $before = $state.state
                     $state.state = 'Blocked'; $state.reasons = @($check.reasons); $state.exchangeGuid = $check.exchangeGuid; $state.recipientType = $check.recipientType
@@ -1295,7 +1319,7 @@ function Invoke-ExLicRequest {
                     $record = New-ExLicUserRecord -User $user -State 'Queued'
                 }
                 $before = $record.state
-                $record.state = 'Queued'; $record.source = 'App'; $record.queuedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
+                $record.state = 'Queued'; $record.source = 'App'; $record.queuedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @(); $record.retryAfterUtc = ''
                 Add-ExLicKnownGuid $record $record.baselineExchangeGuid
                 $record.baselineExchangeGuid = ''; $record.removedByEngine = $false; $record.remediationStartedUtc = ''
                 Save-ExLicUserState $record
@@ -1494,7 +1518,9 @@ function Invoke-ExLicRun {
                 foreach ($id in $ids) {
                     $record = Get-ExLicUserState $id
                     $check = Invoke-ExLicPreflightCheck -Id $id -Settings $settings -State $record
-                    if (-not $check.passed) {
+                    if (-not $check.passed -and (Test-ExLicTemporaryFailure $check.reasons)) {
+                        Set-ExLicDeferred -Record $record -Reasons $check.reasons
+                    } elseif (-not $check.passed) {
                         $record.state = 'Blocked'; $record.reasons = @($check.reasons)
                         Add-ExLicPreventedCount -Status $status -Record $record
                         Save-ExLicUserState $record

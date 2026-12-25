@@ -33,7 +33,7 @@ flowchart LR
 3. **Detect**: list members, record outside additions and removals, classify due members. No deletions here.
 4. Trip the **circuit breaker** if more than the threshold of new cloud mailboxes (any content) appeared within 24 hours. It pauses additions and automatic deletions until an Admin resumes; switching to `Auto` with a larger backlog also pauses.
 5. **Remediate** (`Auto` mode or Admin-approved): a resumable state machine. Automatic deletions are capped at 5 per run and 20 per 24 hours.
-6. **Add** the next batch when the schedule is due.
+6. **Add** the next batch when the schedule is due. A user that fails preflight is `Blocked`; a temporary failure (a check that could not run, or no free seat) keeps the user `Queued` and retries later, and the batch stops when seats run out or after three consecutive check failures.
 7. Update status, alerts and daily metrics.
 
 ## User states

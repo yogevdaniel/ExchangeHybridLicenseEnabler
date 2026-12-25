@@ -97,7 +97,7 @@ Describe 'Engine scenarios' {
         Mock -ModuleName ExLic.Engine Get-ExLicSkus {
             $plans = { param($name, $id) [pscustomobject]@{ servicePlanName = $name; servicePlanId = $id } }
             @(
-                [pscustomobject]@{ skuId = $global:F.SkuE5; skuPartNumber = 'E5'; consumedUnits = 0; prepaidUnits = @{ enabled = 25; warning = 0 }; servicePlans = @((& $plans 'EXCHANGE_S_ENTERPRISE' 'p1'), (& $plans 'EXCHANGE_ANALYTICS' 'p2')) }
+                [pscustomobject]@{ skuId = $global:F.SkuE5; skuPartNumber = 'E5'; consumedUnits = [int]$global:F.Consumed; prepaidUnits = @{ enabled = 25; warning = 0 }; servicePlans = @((& $plans 'EXCHANGE_S_ENTERPRISE' 'p1'), (& $plans 'EXCHANGE_ANALYTICS' 'p2')) }
                 [pscustomobject]@{ skuId = $global:F.SkuK; skuPartNumber = 'KIOSK'; consumedUnits = 0; prepaidUnits = @{ enabled = 5; warning = 0 }; servicePlans = @(& $plans 'EXCHANGE_S_DESKLESS' 'p3') }
             )
         }
@@ -647,6 +647,26 @@ Describe 'Engine scenarios' {
         $s = InModuleScope ExLic.Engine { Get-ExLicSettings }
         $s.addSchedule.timeZone | Should -Be 'Asia/Jerusalem'
         $s.batchSize | Should -Be 7
+    }
+
+    It 'E8: an Exchange outage keeps users queued instead of blocking them' {
+        $ids = 'a', 'b', 'c', 'd', 'e'
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = $ids } | Out-Null
+        Mock -ModuleName ExLic.Engine Get-ExLicMailboxState { throw 'throttled' }
+        Invoke-Run AddBatch
+        foreach ($id in $ids) { (Get-FakeState $id).state | Should -Be 'Queued' }
+        Should -Invoke -ModuleName ExLic.Engine Get-ExLicMailboxState -Times 3 -Exactly
+    }
+
+    It 'E8: running out of seats stops the batch and keeps the others queued' {
+        $ids = 'a', 'b', 'c', 'd', 'e'
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = $ids } | Out-Null
+        $global:F.Consumed = 23
+        Invoke-Run AddBatch
+        $global:F.Added.Count | Should -Be 2
+        @($ids | Where-Object { (Get-FakeState $_).state -eq 'Queued' }).Count | Should -Be 3
     }
 
     It 'respects batch size and the daily maximum' {

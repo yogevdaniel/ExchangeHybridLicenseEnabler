@@ -135,6 +135,7 @@
     "Dequeued": "הוסר מהתור",
     "AddedToGroup": "נוסף לקבוצה",
     "PreflightBlocked": "נחסם בבדיקה מקדימה",
+    "PreflightDeferred": "נדחה: ינוסה שוב",
     "PreflightPreview": "תצוגה מקדימה של בדיקה",
     "RemovedFromGroupExternally": "הוסר מהקבוצה מחוץ לאפליקציה",
     "DetectedOutsideAddition": "זוהתה הוספה מחוץ לאפליקציה",

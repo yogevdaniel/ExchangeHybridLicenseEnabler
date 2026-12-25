@@ -135,6 +135,7 @@
     "Dequeued": "Removed from queue",
     "AddedToGroup": "Added to group",
     "PreflightBlocked": "Blocked by preflight",
+    "PreflightDeferred": "Deferred: will retry",
     "PreflightPreview": "Preflight preview",
     "RemovedFromGroupExternally": "Removed from group externally",
     "DetectedOutsideAddition": "Outside addition detected",
