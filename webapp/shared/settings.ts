@@ -9,7 +9,7 @@ export const DEFAULT_SETTINGS: Settings = {
   skuPartNumber: '',
   batchSize: 10,
   maxPerDay: 50,
-  addSchedule: { enabled: true, days: [0, 1, 2, 3, 4], time: '09:00', timeZone: 'Asia/Jerusalem' },
+  addSchedule: { enabled: true, days: [0, 1, 2, 3, 4], time: '09:00', timeZone: 'UTC' },
   monitorIntervalMinutes: 30,
   protectedIntervalHours: 6,
   observationHours: 72,
@@ -18,6 +18,9 @@ export const DEFAULT_SETTINGS: Settings = {
   remediationTimeoutHours: 48,
   theme: 'system',
   language: 'en',
+  setupCompletedUtc: '',
+  setupCompletedBy: '',
+  setupPrefilled: [],
 };
 
 export const RANGES = {

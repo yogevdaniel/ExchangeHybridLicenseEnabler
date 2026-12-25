@@ -6,7 +6,7 @@ import type { Principal } from '../server/src/auth.ts';
 import { MemoryTableStore } from '../server/src/fake/store.ts';
 import { fromRow, toRow } from '../server/src/rows.ts';
 import type { Jobs } from '../server/src/services.ts';
-import { DEFAULT_SETTINGS } from '../shared/settings.ts';
+import { DEFAULT_SETTINGS, EDITABLE_KEYS } from '../shared/settings.ts';
 
 const ADMIN_ID = '11111111-1111-4111-8111-111111111111';
 const USER_ID = '22222222-2222-4222-8222-222222222222';
@@ -61,7 +61,7 @@ beforeEach(async () => {
   store = new MemoryTableStore();
   started = [];
   failJobs = false;
-  store.upsert('config', toRow('config', 'settings', DEFAULT_SETTINGS));
+  store.upsert('config', toRow('config', 'settings', { ...DEFAULT_SETTINGS, setupCompletedUtc: '2026-01-01T00:00:00Z' }));
   store.upsert('users', toRow('user', USER_ID, {
     id: USER_ID, upn: 'user1@contoso.com', displayName: 'User One', state: 'NeedsReview', source: 'App', reasons: [],
   }, { state: 'NeedsReview', upn: 'user1@contoso.com' }));
@@ -101,6 +101,31 @@ describe('dashboard warnings', () => {
     expect(view.body).toMatchObject({ stale: true, alertsConfigured: false });
     store.upsert('config', toRow('config', 'status', { lastRunUtc: new Date().toISOString() }));
     expect((await call('GET', '/api/dashboard', 'Reader')).body.stale).toBe(false);
+  });
+});
+
+describe('first setup', () => {
+  beforeEach(() => store.upsert('config', toRow('config', 'settings', DEFAULT_SETTINGS)));
+
+  it('refuses queue, approve and changing runs until it is completed', async () => {
+    expect((await call('GET', '/api/me', 'Reader')).body.setupCompleted).toBe(false);
+    for (const [path, body] of [['/api/rollout/queue', { ids: [USER_ID] }], [`/api/review/${USER_ID}/approve`, { confirmUpn: 'user1@contoso.com' }], ['/api/run', { action: 'AddBatch' }], ['/api/run', { action: 'Remediate' }]] as const) {
+      const res = await call('POST', path, 'Admin', body);
+      expect(res.status, path).toBe(409);
+      expect(res.body.error.code).toBe('setupRequired');
+    }
+    expect((await call('POST', '/api/run', 'Operator', { action: 'Monitor' })).status).toBe(202);
+    expect(await requests()).toHaveLength(0);
+  });
+
+  it('lets only an Admin complete it, once, with validated settings', async () => {
+    const full = { ...Object.fromEntries(EDITABLE_KEYS.map((k) => [k, DEFAULT_SETTINGS[k]])), batchSize: 3 };
+    expect((await call('POST', '/api/setup/complete', 'Operator', full)).status).toBe(403);
+    expect((await call('POST', '/api/setup/complete', 'Admin', { ...full, batchSize: 0 })).status).toBe(400);
+    expect((await call('POST', '/api/setup/complete', 'Admin', full)).status).toBe(202);
+    expect((await requests())[0].data).toMatchObject({ type: 'CompleteSetup', payload: { batchSize: 3, mode: 'ApprovalRequired' } });
+    store.upsert('config', toRow('config', 'settings', { ...DEFAULT_SETTINGS, setupCompletedUtc: '2026-01-01T00:00:00Z' }));
+    expect((await call('POST', '/api/setup/complete', 'Admin', full)).body.error.code).toBe('setupCompleted');
   });
 });
 

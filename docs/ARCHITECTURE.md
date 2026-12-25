@@ -28,6 +28,8 @@ flowchart LR
 
 ## Engine run
 
+Until an Admin completes **First Setup** (`setupCompletedUtc` in the settings row), runs only detect, preview and update status, and `Queue` and `Approve` requests are refused. `CompleteSetup` saves the settings and the completion in one write; a second one is refused.
+
 1. Take a lease in `locks` (15 minutes, renewed during work), so jobs never overlap.
 2. Process pending web requests. The engine re-checks the requester's role; for Admin actions it looks the requester up in the web app's role assignments rather than trusting the request row. A request is tried at most 3 times; preflight results are stored 50 users per row (`requests` table, partition `res`).
 3. **Detect**: list members, record outside additions and removals, classify due members. No deletions here.

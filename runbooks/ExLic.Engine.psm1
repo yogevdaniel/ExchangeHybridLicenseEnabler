@@ -51,7 +51,7 @@ function Get-ExLicDefaultSettings {
         webServicePrincipalId   = ''
         batchSize               = 10
         maxPerDay               = 50
-        addSchedule             = [ordered]@{ enabled = $true; days = @(0, 1, 2, 3, 4); time = '09:00'; timeZone = 'Asia/Jerusalem' }
+        addSchedule             = [ordered]@{ enabled = $true; days = @(0, 1, 2, 3, 4); time = '09:00'; timeZone = 'UTC' }
         monitorIntervalMinutes  = 30
         protectedIntervalHours  = 6
         observationHours        = 72
@@ -934,6 +934,7 @@ function Set-ExLicDeferred {
 function Invoke-ExLicAddBatch {
     param($Settings, $Status, [switch]$Force)
     $now = Get-ExLicNow
+    if (-not $Settings.setupCompletedUtc) { Write-Output 'Additions wait for First Setup in the web app.'; return }
     Test-ExLicBreaker -Settings $Settings -Status $Status
     if ($Status.paused) { Write-Output 'Additions are paused by the circuit breaker.'; return }
     if (-not $Force -and -not (Test-ExLicBatchDue -Settings $Settings -NowUtc $now -LastBatchDate $Status.lastBatchDate)) { return }
@@ -1325,6 +1326,7 @@ function Invoke-ExLicRemediationStep {
 function Invoke-ExLicRemediation {
     <# Phase 2: start or resume the state machine for duplicates and approved deletions. #>
     param($Settings, $Status)
+    if (-not $Settings.setupCompletedUtc) { return }
     $all = @(Get-ExLicUserStates)
     Test-ExLicBreaker -Settings $Settings -Status $Status -Records $all
     $records = @($all | Where-Object { $_.remediationStep -or $_.state -eq 'Duplicate' })
@@ -1375,13 +1377,37 @@ function Invoke-ExLicRemediation {
 
 #region Requests from the web app
 
+function Set-ExLicWebSettings {
+    <# Validates what the web app sent and saves it, with the completion of First Setup, in one write. #>
+    param($Changes, $Settings, $Status, [hashtable]$Completion = @{})
+    $new = [ordered]@{}
+    foreach ($k in $Settings.Keys) { $new[$k] = $Settings[$k] }
+    foreach ($k in 'mode', 'batchSize', 'maxPerDay', 'addSchedule', 'protectedIntervalHours', 'observationHours', 'circuitBreakerThreshold', 'treatOrgRetentionAsHold', 'remediationTimeoutHours', 'theme', 'language') {
+        if ($Changes.Keys -contains $k) { $new[$k] = $Changes[$k] }
+    }
+    foreach ($k in $Completion.Keys) { $new[$k] = $Completion[$k] }
+    $invalid = Test-ExLicSettings $new
+    if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }
+    $autoStarts = $new.mode -eq 'Auto' -and ($Settings.mode -ne 'Auto' -or $Completion.Count)
+    Save-ExLicSettings $new
+    foreach ($k in @($new.Keys)) { $Settings[$k] = $new[$k] }
+    if ($autoStarts -and -not $Status.paused) {
+        # Switching to Auto must not silently delete a backlog larger than the breaker allows.
+        $backlog = @(Get-ExLicUserStates | Where-Object { $_.classification -eq 'Duplicate' -and $_.state -in 'Duplicate', 'NeedsReview' -and -not $_.approvedBy })
+        if ($backlog.Count -gt [int]$new.circuitBreakerThreshold) {
+            Suspend-ExLicChanges $Status "$($backlog.Count) duplicate mailboxes were waiting when the mode changed to Auto. Review them, then resume to delete them."
+        }
+    }
+}
+
 function Invoke-ExLicRequest {
     param($Request, $Settings, $Status)
     $p = $Request.payload
     $actor = @{ Actor = [string]$Request.requestedBy; ActorType = 'user' }
-    $adminOnly = @('Approve', 'Reject', 'Settings', 'Resume')
+    $adminOnly = @('Approve', 'Reject', 'Settings', 'Resume', 'CompleteSetup')
     if ($Request.type -in $adminOnly -and ($Request.requestedByRole -ne 'Admin' -or -not (Test-ExLicAppAdmin -UserId $Request.requestedById -Settings $Settings))) { throw 'Only an Admin can perform this action.' }
     if ($Request.requestedByRole -notin 'Admin', 'Operator') { throw 'The requester has no permission for this action.' }
+    if ($Request.type -in 'Queue', 'Approve' -and -not $Settings.setupCompletedUtc) { throw 'An Admin must complete First Setup in the web app first.' }
 
     switch ($Request.type) {
         'Preflight' {
@@ -1500,24 +1526,15 @@ function Invoke-ExLicRequest {
             return @{ ok = $true }
         }
         'Settings' {
-            $new = [ordered]@{}
-            foreach ($k in $Settings.Keys) { $new[$k] = $Settings[$k] }
-            foreach ($k in 'mode', 'batchSize', 'maxPerDay', 'addSchedule', 'protectedIntervalHours', 'observationHours', 'circuitBreakerThreshold', 'treatOrgRetentionAsHold', 'remediationTimeoutHours', 'theme', 'language') {
-                if ($p.Keys -contains $k) { $new[$k] = $p[$k] }
-            }
-            $invalid = Test-ExLicSettings $new
-            if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }
-            $modeBefore = $Settings.mode
-            Save-ExLicSettings $new
-            foreach ($k in $new.Keys) { $Settings[$k] = $new[$k] }
+            Set-ExLicWebSettings -Changes $p -Settings $Settings -Status $Status
             Write-ExLicAudit -Action 'SettingsChanged' -Target @{} -Before $p.previous -After $p @actor
-            if ($new.mode -eq 'Auto' -and $modeBefore -ne 'Auto' -and -not $Status.paused) {
-                # Switching to Auto must not silently delete a backlog larger than the breaker allows.
-                $backlog = @(Get-ExLicUserStates | Where-Object { $_.classification -eq 'Duplicate' -and $_.state -in 'Duplicate', 'NeedsReview' -and -not $_.approvedBy })
-                if ($backlog.Count -gt [int]$new.circuitBreakerThreshold) {
-                    Suspend-ExLicChanges $Status "$($backlog.Count) duplicate mailboxes were waiting when the mode changed to Auto. Review them, then resume to delete them."
-                }
-            }
+            return @{ ok = $true }
+        }
+        'CompleteSetup' {
+            if ($Settings.setupCompletedUtc) { throw 'First Setup is already completed.' }
+            $completion = @{ setupCompletedUtc = (Get-ExLicNow).ToString('o'); setupCompletedBy = [string]$Request.requestedBy }
+            Set-ExLicWebSettings -Changes $p -Settings $Settings -Status $Status -Completion $completion
+            Write-ExLicAudit -Action 'SetupCompleted' -Target @{} -After $p @actor
             return @{ ok = $true }
         }
         'Resume' {
@@ -1684,7 +1701,7 @@ function Initialize-ExLicSettings {
     param([string]$Json, [switch]$Reset)
     $provided = if ($Json) { $Json | ConvertFrom-Json -AsHashtable } else { @{} }
     $existing = ConvertFrom-ExLicRow (Get-ExLicEntity 'config' 'config' 'settings')
-    $settings = Get-ExLicSettings
+    $settings = if ($Reset) { Get-ExLicDefaultSettings } else { Get-ExLicSettings }
     $owned = @('groupId', 'groupName', 'skuId', 'skuPartNumber', 'monitorIntervalMinutes', 'webServicePrincipalId')
     foreach ($k in $provided.Keys) {
         if (-not $existing -or $Reset -or $owned -contains $k) {
@@ -1698,6 +1715,16 @@ function Initialize-ExLicSettings {
         $iana = $null
         if ($provided.addSchedule.timeZone) { $settings.addSchedule.timeZone = $provided.addSchedule.timeZone }
         elseif ([TimeZoneInfo]::TryConvertWindowsIdToIanaId([string]$settings.addSchedule.timeZone, [ref]$iana)) { $settings.addSchedule.timeZone = $iana }
+    }
+    if (-not $existing -or $Reset) {
+        # An Admin confirms the settings in the web app before anything is added or deleted.
+        $settings.setupCompletedUtc = ''; $settings.setupCompletedBy = ''
+        $settings.setupPrefilled = @(foreach ($k in $provided.Keys | Where-Object { $owned -notcontains $_ }) {
+                if ($k -eq 'addSchedule') { foreach ($s in @($provided.addSchedule.Keys)) { "addSchedule.$s" } } else { $k }
+            })
+    } elseif (@($existing.Keys) -notcontains 'setupCompletedUtc') {
+        # Deployments made before First Setup existed keep running.
+        $settings.setupCompletedUtc = (Get-ExLicNow).ToString('o'); $settings.setupCompletedBy = 'upgrade'
     }
     $invalid = Test-ExLicSettings $settings
     if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }

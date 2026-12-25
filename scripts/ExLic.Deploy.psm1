@@ -1110,6 +1110,7 @@ function Invoke-ExLicDeployment {
             return
         }
         Confirm-ExLicGroupMembers $answers
+        if ($Options.ResetSettings) { Write-ExLicLog 'Settings are reset: additions and cleanup pause until an Admin completes First Setup in the web app.' Warn }
         if ($provided['acceptPermissions'] -ne $true -and -not (Confirm-ExLicStep 'Approve these permissions and deploy?')) { Write-ExLicLog 'Cancelled.' Warn; return }
 
         $manifest = Get-ExLicExistingManifest $answers.subscriptionId $answers.resourceGroup $answers.namePrefix
@@ -1216,6 +1217,7 @@ function Invoke-ExLicDeployment {
             Test-ExLicDeploymentHealth -AutomationId $automationId -WebUrl $outputs.webUrl
         }
         Write-ExLicLog "`nDeployment complete. Web app: $($outputs.webUrl)" Success
+        Write-ExLicLog 'On a new installation (or after -ResetSettings), an Admin opens the web app and completes First Setup; until then nothing is added or deleted.'
         if (-not (Test-ExLicUnattended) -and (Read-Host 'Save these answers to a config file for next time? [y/N]') -match '^(y|yes)$') {
             $path = Join-Path (Get-Location) "ExLic.config.$($answers.namePrefix).json"
             ConvertTo-ExLicConfigText (Merge-ExLicSetupAnswers @($answers, $provided)) | Set-Content -LiteralPath $path

@@ -3,7 +3,7 @@ import { Router, type Request, type Response } from 'express';
 import {
   RUN_ACTIONS, STATES, USER_ACTIONS,
   type ActivityPage, type Candidate, type Dashboard, type DirectoryUser, type Me, type Page,
-  type Reports, type RequestView, type Role, type Submitted, type UserRecord, type UserState,
+  type Reports, type RequestView, type Role, type Settings, type Submitted, type UserRecord, type UserState,
 } from '../../shared/types.ts';
 import { EDITABLE_KEYS, validateSettings, type EditableKey } from '../../shared/settings.ts';
 import { atLeast, highestRole, type Principal, type VerifyToken } from './auth.ts';
@@ -96,9 +96,15 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
     });
   }
 
-  api.get('/me', (_req, res) => {
+  /** The engine enforces this too; refusing here gives a clear answer at once. */
+  const requireSetup = async () => {
+    if (!(await repo.getSettings()).setupCompletedUtc) throw new HttpError(409, 'setupRequired', 'First Setup is not completed');
+  };
+
+  api.get('/me', async (_req, res) => {
     const { oid, upn, name, role } = user(res);
-    res.json({ oid, upn, name, role } satisfies Me);
+    const setupCompleted = !!(await repo.getSettings()).setupCompletedUtc;
+    res.json({ oid, upn, name, role, setupCompleted } satisfies Me);
   });
 
   api.get('/dashboard', async (_req, res) => {
@@ -197,6 +203,7 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
   });
 
   api.post('/rollout/queue', requireRole('Operator'), async (req, res) => {
+    await requireSetup();
     await submit(res, 'Queue', { ids: ids(req.body?.ids) });
   });
 
@@ -223,6 +230,7 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
   }
 
   api.post('/review/:id/approve', requireRole('Admin'), async (req, res) => {
+    await requireSetup();
     const confirmUpn = text(req.body?.confirmUpn, 'confirmUpn', 320, 1);
     const record = await reviewable(req.params.id);
     if (confirmUpn !== record.upn) throw new HttpError(400, 'upnMismatch', 'The user principal name does not match');
@@ -247,6 +255,7 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
 
   api.post('/run', requireRole('Operator'), async (req, res) => {
     const action = oneOf(req.body?.action, RUN_ACTIONS, 'action');
+    if (action === 'AddBatch' || action === 'Remediate') await requireSetup();
     const jobName = randomUUID();
     if (!(await startJob(jobName, { Action: action }))) throw new HttpError(502, 'jobStartFailed', 'Could not start the job');
     res.status(202).json({ jobName });
@@ -305,13 +314,12 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
     res.json(await repo.getSettings());
   });
 
-  api.put('/settings', requireRole('Admin'), async (req, res) => {
-    const body: unknown = req.body;
+  /** The body merged over the current settings, or a 400 naming the invalid keys. */
+  function parseSettings(body: unknown, current: Settings): Settings {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalidInput', 'Expected an object');
     const extra = Object.keys(body).filter((k) => !EDITABLE_KEYS.includes(k as EditableKey));
     if (extra.length) throw new HttpError(400, 'invalidSettings', 'Unknown or read-only settings', extra);
     const changesIn = body as Record<string, unknown>;
-    const current = await repo.getSettings();
     const schedule = changesIn.addSchedule;
     if (schedule !== undefined && (!schedule || typeof schedule !== 'object' || Array.isArray(schedule))) {
       throw new HttpError(400, 'invalidSettings', 'Invalid settings', ['addSchedule']);
@@ -330,7 +338,12 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
     };
     const invalid = validateSettings(merged);
     if (invalid.length) throw new HttpError(400, 'invalidSettings', 'Invalid settings', invalid);
+    return merged;
+  }
 
+  api.put('/settings', requireRole('Admin'), async (req, res) => {
+    const current = await repo.getSettings();
+    const merged = parseSettings(req.body, current);
     const changed: Record<string, unknown> = {};
     const previous: Record<string, unknown> = {};
     for (const key of EDITABLE_KEYS) {
@@ -342,6 +355,13 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now, alert
       return;
     }
     await submit(res, 'Settings', { ...changed, previous });
+  });
+
+  api.post('/setup/complete', requireRole('Admin'), async (req, res) => {
+    const current = await repo.getSettings();
+    if (current.setupCompletedUtc) throw new HttpError(409, 'setupCompleted', 'First Setup is already completed');
+    const merged = parseSettings(req.body, current);
+    await submit(res, 'CompleteSetup', Object.fromEntries(EDITABLE_KEYS.map((k) => [k, merged[k]])));
   });
 
   api.post('/settings/resume', requireRole('Admin'), async (_req, res) => {

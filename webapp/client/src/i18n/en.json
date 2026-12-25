@@ -15,6 +15,7 @@
     "activity": "Activity log",
     "reports": "Reports",
     "settings": "Settings",
+    "setup": "First Setup",
     "toggle": "Toggle navigation",
     "close": "Close navigation"
   },
@@ -147,6 +148,7 @@
     "ClassifiedUncertain": "Classified as uncertain",
     "CircuitBreakerTripped": "Circuit breaker tripped",
     "CircuitBreakerReset": "Circuit breaker reset",
+    "SetupCompleted": "First Setup completed",
     "UserError": "User could not be processed",
     "RemediationStarted": "Remediation started",
     "EvidenceRecorded": "Evidence recorded",
@@ -224,6 +226,7 @@
     "approve": "Approve deletion",
     "reject": "Keep mailbox",
     "settings": "Save settings",
+    "completeSetup": "Finish First Setup",
     "resume": "Resume additions",
     "submitted": "{name}: sent to the engine",
     "waiting": "Waiting for the engine to process the request…",
@@ -247,7 +250,9 @@
     "tooLarge": "The request is too large.",
     "jobStartFailed": "The runbook job couldn't be started.",
     "internal": "The server couldn't complete the request.",
-    "network": "Can't reach the server. Check your connection."
+    "network": "Can't reach the server. Check your connection.",
+    "setupRequired": "An Admin needs to complete First Setup first.",
+    "setupCompleted": "First Setup is already completed."
   },
   "dashboard": {
     "title": "Dashboard",
@@ -552,10 +557,8 @@
     "maxPerDay": "Maximum users per day",
     "monitoring": "Monitoring and safety",
     "observationHours": "Observation window (hours)",
-    "observationHint": "How long a new member is watched before it counts as protected.",
     "protectedIntervalHours": "Protected users check interval (hours)",
     "circuitBreakerThreshold": "Circuit breaker threshold",
-    "circuitBreakerHint": "Pause additions and automatic deletions when more than this many new cloud mailboxes appear within 24 hours.",
     "remediationTimeoutHours": "Remediation timeout (hours)",
     "treatOrgRetentionAsHold": "Treat organization retention policies as a hold",
     "appearance": "Default appearance",
@@ -572,5 +575,49 @@
     "invalidTime": "Enter a valid time.",
     "invalidTimeZone": "Choose a valid time zone.",
     "selectDay": "Choose at least one day or turn the schedule off."
+  },
+  "fieldHelp": {
+    "mode": "What happens when an empty duplicate mailbox is found. All three modes still add users.",
+    "scheduleEnabled": "Turns the scheduled batch on or off; off means users wait until someone uses Run now.",
+    "days": "The batch starts on these days; there is one scheduled batch per day.",
+    "time": "The batch starts on the first engine run at or after this time.",
+    "timeZone": "The time zone of the days and the time.",
+    "batchSize": "The most users added in one batch, which is also the normal daily pace.",
+    "maxPerDay": "The upper limit for a day, including extra batches started with Run now.",
+    "observationHours": "How long a new user is checked on every run before counting as protected.",
+    "protectedIntervalHours": "How often settled users are checked again.",
+    "circuitBreakerThreshold": "Pause additions and automatic deletions when more than this many new cloud mailboxes appear within 24 hours.",
+    "remediationTimeoutHours": "How long a cleanup may take before it goes to review; license removal can take hours.",
+    "treatOrgRetentionAsHold": "Never delete mailboxes covered by an organization-wide retention policy.",
+    "theme": "The default for people who have not chosen their own theme.",
+    "language": "The default for people who have not chosen their own language."
+  },
+  "setup": {
+    "title": "First Setup",
+    "subtitle": "Confirm how the app works before anything is added or deleted",
+    "steps": {
+      "welcome": "Welcome",
+      "mode": "Duplicates",
+      "schedule": "Adding users",
+      "safety": "Safety",
+      "review": "Finish"
+    },
+    "what": "A user whose mailbox is on-premises can get a second, empty cloud mailbox when given an Exchange Online license. That splits mail and breaks migration.",
+    "does": "This app adds users to the licensed group in batches, checks each one first, watches them, and handles duplicate mailboxes safely. Nothing is added or deleted until you finish these steps.",
+    "autoWarning": "In Auto mode mailboxes are deleted without a person approving. Deletion cannot be undone.",
+    "recommended": "Recommended values for monitoring and safety are already selected.",
+    "details": "Show details",
+    "back": "Back",
+    "next": "Next",
+    "finish": "Finish",
+    "checkAgain": "Check again",
+    "saving": "Saving. The engine has to start first, which can take a few minutes.",
+    "pending": "The settings are not saved yet. The next scheduled run saves them; check again in a few minutes.",
+    "jobFailed": "The engine job failed. Try again.",
+    "waiting": "An Admin needs to complete First Setup.",
+    "done": "First Setup is complete.",
+    "nextUsers": "Next: choose users",
+    "on": "On",
+    "off": "Off"
   }
 }

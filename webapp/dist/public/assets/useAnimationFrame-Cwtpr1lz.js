@@ -1,0 +1,1 @@
+import{r as e}from"./Label-kjp5MhGP.js";import{br as t}from"./common-BZPY0kMu.js";var n=e=>(e(0),0),r=e=>e;function i(){let{targetDocument:i}=t(),a=i?.defaultView,o=a?a.requestAnimationFrame:n,s=a?a.cancelAnimationFrame:r;return e(o,s)}export{i as t};

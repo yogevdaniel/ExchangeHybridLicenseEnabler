@@ -89,6 +89,11 @@ export interface Settings {
   remediationTimeoutHours: number;
   theme: ThemePref;
   language: Language;
+  /** Set once by First Setup; read-only. Empty until then. */
+  setupCompletedUtc: string;
+  setupCompletedBy: string;
+  /** Settings that came from the config file at deployment. */
+  setupPrefilled: string[];
 }
 
 export interface Alert {
@@ -141,6 +146,7 @@ export interface Me {
   upn: string;
   name: string;
   role: Role;
+  setupCompleted: boolean;
 }
 
 export interface Dashboard {

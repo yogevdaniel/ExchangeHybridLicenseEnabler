@@ -56,6 +56,7 @@ interface AppContextValue {
   /** Bumped when the engine finishes something, so pages reload their data. */
   revision: number;
   refreshAll: () => void;
+  reloadMe: () => Promise<Me | undefined>;
 }
 
 export const AppContext = createContext<AppContextValue | null>(null);

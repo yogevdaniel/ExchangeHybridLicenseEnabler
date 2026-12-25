@@ -7,7 +7,7 @@ import { BarList, SegmentBar } from '../components/charts.tsx';
 import { ConfirmDialog, ErrorState, LoadingBlock, Ltr, PageHeader, ResultBadge, RoleButton, Section } from '../components/common.tsx';
 import { useI18n } from '../prefs.tsx';
 import { useRequests } from '../requests.tsx';
-import { RouterLink } from '../router.tsx';
+import { RouterLink, useLocation } from '../router.tsx';
 
 const STATE_COLORS = { Protected: 2, Migrated: 6, Added: 1, Queued: 7, Blocked: 4, NeedsReview: 3, Duplicate: 4, Remediating: 3, Remediated: 5, Kept: 7, Removed: 7 } as const;
 
@@ -22,6 +22,7 @@ export default function DashboardPage() {
   const { data, error, loading, reload } = useQuery<Dashboard>('/dashboard');
   const { t, dateTime } = useI18n();
   const { api } = useApp();
+  const { params } = useLocation();
   const { submit } = useRequests();
   const [confirmResume, setConfirmResume] = useState(false);
   const [resuming, setResuming] = useState(false);
@@ -40,6 +41,14 @@ export default function DashboardPage() {
     <>
       {header}
       {error && <ErrorState error={error} onRetry={reload} />}
+      {params.get('setup') === 'done' && (
+        <MessageBar intent="success" layout="multiline">
+          <MessageBarBody><MessageBarTitle>{t('setup.done')}</MessageBarTitle></MessageBarBody>
+          <MessageBarActions>
+            <RouterLink to="/rollout">{t('setup.nextUsers')} <ArrowRight16Regular className="flip-rtl" /></RouterLink>
+          </MessageBarActions>
+        </MessageBar>
+      )}
       {data.stale && (
         <MessageBar intent="warning" layout="multiline">
           <MessageBarBody>

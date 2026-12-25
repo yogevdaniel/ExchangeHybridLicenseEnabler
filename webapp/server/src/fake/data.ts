@@ -199,14 +199,18 @@ export function seed(store: MemoryTableStore, now = new Date()) {
     }
   }
 
-  const settings = { ...DEFAULT_SETTINGS, groupId: MANAGED_GROUP, groupName: 'Exchange Licensed Users', skuId: '22222222-2222-4222-8222-222222222222', skuPartNumber: 'SPE_E5' };
+  const settings = {
+    ...DEFAULT_SETTINGS, groupId: MANAGED_GROUP, groupName: 'Exchange Licensed Users', skuId: '22222222-2222-4222-8222-222222222222', skuPartNumber: 'SPE_E5',
+    // DEV_SETUP=1 shows First Setup, as on a new installation.
+    ...(process.env.DEV_SETUP ? {} : { setupCompletedUtc: ago(24 * 40).toISOString(), setupCompletedBy: 'admin@contoso.com' }),
+  };
   store.upsert('config', toRow('config', 'settings', settings));
   store.upsert('config', toRow('config', 'status', {
     paused: true,
-    pauseReason: '5 duplicate mailboxes detected in one run (threshold 3).',
+    pauseReason: '5 new cloud mailboxes appeared within 24 hours (threshold 3).',
     pausedUtc: ago(2).toISOString(),
     alerts: [
-      { severity: 'error', code: 'Paused', args: ['5 duplicate mailboxes detected in one run (threshold 3).'] },
+      { severity: 'error', code: 'Paused', args: ['5 new cloud mailboxes appeared within 24 hours (threshold 3).'] },
       { severity: 'warning', code: 'NeedsReview', args: [String(counts.NeedsReview)] },
       { severity: 'warning', code: 'AddedOutside', args: ['2'] },
     ],
@@ -220,7 +224,7 @@ export function seed(store: MemoryTableStore, now = new Date()) {
     addedToday: 10,
   }));
 
-  auditRow(store, ago(2), 'CircuitBreakerTripped', {}, { details: '5 duplicate mailboxes detected in one run (threshold 3).' });
+  auditRow(store, ago(2), 'CircuitBreakerTripped', {}, { details: '5 new cloud mailboxes appeared within 24 hours (threshold 3).' });
   auditRow(store, ago(24 * 40), 'DeploymentInitialized', {}, { actor: 'deployment', actorType: 'system', after: settings });
   auditRow(store, ago(24 * 6), 'SettingsChanged', {}, { actor: 'admin@contoso.com', actorType: 'user', before: { batchSize: 5 }, after: { batchSize: 10 } });
   auditRow(store, ago(24 * 3), 'ApprovalRefused', { upn: 'user49@contoso.com', id: sampleId(49) }, { actor: 'admin@contoso.com', actorType: 'user', result: 'Denied', details: 'A hold applies to the mailbox: LitigationHold.' });

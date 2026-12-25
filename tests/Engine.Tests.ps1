@@ -64,6 +64,7 @@ BeforeAll {
             param($o, $d)
             $s = Get-ExLicDefaultSettings
             $s.groupId = $global:F.Group; $s.skuId = $global:F.SkuE5; $s.skuPartNumber = 'E5'; $s.webServicePrincipalId = 'websp'
+            $s.setupCompletedUtc = '2026-01-01T00:00:00Z'; $s.addSchedule.timeZone = 'Asia/Jerusalem'
             if (-not $d) { $s.mode = 'Auto' }
             foreach ($k in $o.Keys) { $s[$k] = $o[$k] }
             Save-ExLicSettings $s
@@ -155,6 +156,62 @@ Describe 'Engine scenarios' {
         $global:F.Removed | Should -BeNullOrEmpty
         (Get-FakeState 'fresh').state | Should -Be 'NeedsReview'
         @($records | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] -and $_.Message -like 'STATUS *"needsReview":1*' }).Count | Should -Be 1
+    }
+
+    It 'N4: a new installation is not completed and remembers prefilled values' {
+        $global:F.Tables.Clear()
+        InModuleScope ExLic.Engine { Initialize-ExLicSettings -Json '{"groupId":"g","skuId":"s","mode":"Auto","addSchedule":{"days":[1]}}' } | Out-Null
+        $s = InModuleScope ExLic.Engine { Get-ExLicSettings }
+        $s.setupCompletedUtc | Should -BeExactly ''
+        $s.setupPrefilled | Should -Be 'mode', 'addSchedule.days'
+        $s.addSchedule.time | Should -Be '09:00'
+        $s.addSchedule.timeZone | Should -Be 'UTC'
+    }
+
+    It 'N4: an upgrade from before First Setup is completed, and a reset is not' {
+        Set-FakeSettings @{ batchSize = 7 }
+        InModuleScope ExLic.Engine {
+            $s = Get-ExLicSettings; $s.Remove('setupCompletedUtc'); Save-ExLicSettings $s
+            Initialize-ExLicSettings -Json '{"groupId":"g"}'
+        } | Out-Null
+        $s = InModuleScope ExLic.Engine { Get-ExLicSettings }
+        $s.setupCompletedUtc | Should -Not -BeNullOrEmpty
+        $s.batchSize | Should -Be 7
+        InModuleScope ExLic.Engine { Initialize-ExLicSettings -Json '{"groupId":"g"}' -Reset } | Out-Null
+        $s = InModuleScope ExLic.Engine { Get-ExLicSettings }
+        $s.setupCompletedUtc | Should -BeExactly ''
+        $s.batchSize | Should -Be 10
+    }
+
+    It 'N4: nothing is added, queued, approved or deleted before First Setup, even if the web app is bypassed' {
+        foreach ($id in 'a', 'b') { $null = New-FakeUser -Id $id }
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('a') } | Out-Null
+        Invoke-Run ProcessRequests
+        $null = $global:F.Members.Add('b'); Set-FakeDuplicate 'b'
+        Set-FakeSettings @{ setupCompletedUtc = ''; mode = 'Auto' }
+        $queue = Add-FakeRequest -Type Queue -Payload @{ ids = @('b') } -Role Operator
+        Invoke-Run
+        Invoke-Run AddBatch
+        $global:F.Added | Should -BeNullOrEmpty
+        $global:F.Removed | Should -BeNullOrEmpty
+        (Get-FakeResult $queue).status | Should -Be 'Failed'
+        (Get-FakeState 'b').classification | Should -Not -BeNullOrEmpty
+        (Get-FakeState 'a').state | Should -Be 'Queued'
+    }
+
+    It 'N4: an Admin completes First Setup once, saving settings and completion together' {
+        Set-FakeSettings @{ setupCompletedUtc = '' }
+        $operator = Add-FakeRequest -Type CompleteSetup -Payload @{ mode = 'ReportOnly' } -Role Operator
+        $admin = Add-FakeRequest -Type CompleteSetup -Payload @{ mode = 'ReportOnly'; batchSize = 3 }
+        $again = Add-FakeRequest -Type CompleteSetup -Payload @{ mode = 'Auto' }
+        Invoke-Run ProcessRequests
+        (Get-FakeResult $operator).status | Should -Be 'Failed'
+        (Get-FakeResult $admin).status | Should -Be 'Done'
+        (Get-FakeResult $again).status | Should -Be 'Failed'
+        $s = InModuleScope ExLic.Engine { Get-ExLicSettings }
+        $s.setupCompletedBy | Should -Be 'admin@contoso.test'
+        $s.mode | Should -Be 'ReportOnly'
+        $s.batchSize | Should -Be 3
     }
 
     It 'S3: copies every audit event to the job stream that goes to Log Analytics' {
@@ -960,6 +1017,7 @@ Describe 'Decision functions' {
     It 'is due once per scheduled day after the start time' {
         InModuleScope ExLic.Engine {
             $s = Get-ExLicDefaultSettings
+            $s.addSchedule.timeZone = 'Asia/Jerusalem'
             $sunday = [datetime]::new(2026, 12, 27, 7, 30, 0, [DateTimeKind]::Utc)
             Test-ExLicBatchDue -Settings $s -NowUtc $sunday | Should -BeTrue
             Test-ExLicBatchDue -Settings $s -NowUtc $sunday -LastBatchDate '2026-12-27' | Should -BeFalse

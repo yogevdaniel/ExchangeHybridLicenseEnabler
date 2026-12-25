@@ -1,12 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Spinner } from '@fluentui/react-components';
 import type { Me, Settings } from '../../shared/types.ts';
-import { ApiError, AppContext, createApi, type Session } from './api.ts';
+import { ApiError, AppContext, createApi, useApp, type Session } from './api.ts';
 import { EmptyState, Rich, Ltr } from './components/common.tsx';
 import { Layout } from './components/Layout.tsx';
 import { useI18n, usePrefs } from './prefs.tsx';
 import { RequestsProvider } from './requests.tsx';
-import { RouterLink, useLocation } from './router.tsx';
+import { navigate, RouterLink, useLocation } from './router.tsx';
 
 const Dashboard = lazy(() => import('./pages/Dashboard.tsx'));
 const Users = lazy(() => import('./pages/Users.tsx'));
@@ -16,13 +16,22 @@ const Run = lazy(() => import('./pages/Run.tsx'));
 const Activity = lazy(() => import('./pages/Activity.tsx'));
 const Reports = lazy(() => import('./pages/Reports.tsx'));
 const SettingsPage = lazy(() => import('./pages/Settings.tsx'));
+const Setup = lazy(() => import('./pages/Setup.tsx'));
 
 function Page() {
   const { path } = useLocation();
   const { t } = useI18n();
+  const { me } = useApp();
   const [, section = '', id] = path.split('/');
+  // Until First Setup is done, only it (for Admins) and the guide are available.
+  const gated = !me.setupCompleted && section !== 'guide';
+  useEffect(() => {
+    if (gated && me.role === 'Admin' && section !== 'setup') navigate('/setup', { replace: true });
+  }, [gated, me.role, section]);
+  if (gated) return me.role === 'Admin' ? <Setup /> : <EmptyState title={t('setup.waiting')} />;
   switch (section) {
-    case '': return <Dashboard />;
+    case '':
+    case 'setup': return <Dashboard />;
     case 'users': return <Users userId={id} />;
     case 'rollout': return <Rollout />;
     case 'review': return <Review />;
@@ -46,10 +55,12 @@ export function App({ session }: { session: Session }) {
 
   const load = useCallback(() => {
     setError(undefined);
-    api.get<Me>('/me').then(setMe, (e: unknown) =>
-      setError(e instanceof ApiError ? e : new ApiError(0, 'internal', String(e))));
+    return api.get<Me>('/me').then((next) => { setMe(next); return next; }, (e: unknown) => {
+      setError(e instanceof ApiError ? e : new ApiError(0, 'internal', String(e)));
+      return undefined;
+    });
   }, [api]);
-  useEffect(load, [load]);
+  useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
     if (me) api.get<Settings>('/settings').then((s) => applyDefaults(s.theme, s.language), () => undefined);
@@ -75,7 +86,7 @@ export function App({ session }: { session: Session }) {
     return <div className="center-screen"><Spinner label={t('app.loading')} /></div>;
   }
   return (
-    <AppContext value={{ api, me, session, revision, refreshAll }}>
+    <AppContext value={{ api, me, session, revision, refreshAll, reloadMe: load }}>
       <RequestsProvider>
         <Layout>
           <Suspense fallback={<Spinner label={t('app.loading')} />}>

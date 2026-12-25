@@ -130,6 +130,13 @@ export function createFakeJobs(store: MemoryTableStore, delayMs = 4000): Jobs {
         auditRow(store, new Date(), 'SettingsChanged', {}, { actor, actorType: 'user', before: previous, after: p });
         return { ok: true };
       }
+      case 'CompleteSetup': {
+        const current = await repo.getSettings();
+        if (current.setupCompletedUtc) throw new Error('First Setup is already completed.');
+        store.upsert('config', toRow('config', 'settings', { ...current, ...p, setupCompletedUtc: new Date().toISOString(), setupCompletedBy: actor }));
+        auditRow(store, new Date(), 'SetupCompleted', {}, { actor, actorType: 'user', after: p });
+        return { ok: true };
+      }
       case 'Resume': {
         const status = await readStatus();
         status.paused = false;

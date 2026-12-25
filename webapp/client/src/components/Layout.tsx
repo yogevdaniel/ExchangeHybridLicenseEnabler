@@ -6,14 +6,15 @@ import {
 import {
   ClipboardTaskListLtr20Regular, DataPie20Regular, DataTrending20Regular, Dismiss20Regular, History20Regular,
   LocalLanguage20Regular, Mail20Filled, Navigation20Regular, People20Regular, Play20Regular, RocketRegular,
-  Settings20Regular, SignOut20Regular, WeatherMoon20Regular, WeatherSunny20Regular,
+  Settings20Regular, SignOut20Regular, WeatherMoon20Regular, WeatherSunny20Regular, Wrench20Regular,
 } from '@fluentui/react-icons';
 import type { Language, Role, ThemePref } from '../../../shared/types.ts';
 import { useApp, useCan } from '../api.ts';
 import { useI18n, useMediaQuery, usePrefs } from '../prefs.tsx';
 import { RouterLink, useLocation } from '../router.tsx';
 
-export const NAV: { path: string; key: string; icon: ReactNode; role?: Role }[] = [
+export const NAV: { path: string; key: string; icon: ReactNode; role?: Role; setup?: boolean }[] = [
+  { path: '/setup', key: 'setup', icon: <Wrench20Regular />, role: 'Admin', setup: true },
   { path: '/', key: 'dashboard', icon: <DataPie20Regular /> },
   { path: '/users', key: 'users', icon: <People20Regular /> },
   { path: '/rollout', key: 'rollout', icon: <RocketRegular />, role: 'Operator' },
@@ -30,9 +31,10 @@ function NavList({ collapsed, onNavigate }: { collapsed?: boolean; onNavigate?: 
   const { t } = useI18n();
   const can = useCan();
   const { path } = useLocation();
+  const { me } = useApp();
   return (
     <ul className="nav-list">
-      {NAV.filter((n) => !n.role || can(n.role)).map((item) => {
+      {NAV.filter((n) => (!n.role || can(n.role)) && !!n.setup === !me.setupCompleted).map((item) => {
         const current = item.path === '/' ? path === '/' : path.startsWith(item.path);
         const link = (
           <RouterLink to={item.path} aria-current={current ? 'page' : undefined} onClick={onNavigate}>

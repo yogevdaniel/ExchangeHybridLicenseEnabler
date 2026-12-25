@@ -1,5 +1,9 @@
 # Operations and troubleshooting
 
+## First Setup
+
+On a new installation (or after `-ResetSettings`) the web app opens on **First Setup** for Admins: mode, schedule, batch sizes and safety limits, with recommended values pre-selected (the mode is `ApprovalRequired`). Until an Admin finishes it, the engine only detects and previews: no additions, queueing, approvals or deletions, even if the web app is bypassed. Upgrades of existing deployments are not interrupted.
+
 ## Daily use
 
 1. **Rollout**: choose users (search, CSV with a `upn` column, or a source group), run preflight, queue the passing users.

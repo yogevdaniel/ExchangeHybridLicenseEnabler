@@ -79,7 +79,7 @@ export function createRepo(store: TableStore, now: () => Date = () => new Date()
     async getSettings(): Promise<Settings> {
       const stored = (await readConfig<Partial<Settings>>('settings')) ?? {};
       const schedule = { ...DEFAULT_SETTINGS.addSchedule, ...(stored.addSchedule ?? {}) };
-      return { ...DEFAULT_SETTINGS, ...stored, addSchedule: { ...schedule, days: list<number>(schedule.days).map(Number) } };
+      return { ...DEFAULT_SETTINGS, ...stored, addSchedule: { ...schedule, days: list<number>(schedule.days).map(Number) }, setupPrefilled: list<string>(stored.setupPrefilled).map(str) };
     },
 
     async getStatus(): Promise<Status> {
