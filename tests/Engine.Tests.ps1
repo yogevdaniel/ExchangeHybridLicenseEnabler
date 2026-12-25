@@ -693,6 +693,42 @@ Describe 'Engine scenarios' {
         $status.addedToday | Should -Be 1
     }
 
+    It 'E10: a user re-added after an approved cleanup is monitored again' {
+        $null = New-FakeUser -Id 'back'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('back') } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'back'
+        $global:F.Users.back.content = @{ hasUserContent = $true; userItems = 2; totalItems = 5; totalSize = '1 MB'; folders = @() }
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Invoke-Run
+        Add-FakeRequest -Type Approve -Payload (New-Approval 'back') | Out-Null
+        Invoke-Run
+        (Get-FakeState 'back').state | Should -Be 'Remediated'
+        (Get-FakeState 'back').approvedBy | Should -BeNullOrEmpty
+
+        Add-FakeRequest -Type ClearBlock -Payload @{ ids = @('back') } | Out-Null
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('back') } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'back'
+        $global:F.Now = $global:F.Now.AddHours(25)
+        Invoke-Run Monitor
+        (Get-FakeState 'back').state | Should -Be 'NeedsReview'
+    }
+
+    It 'E10: repairs rows that kept a stale approval' {
+        $null = New-FakeUser -Id 'old'
+        $null = $global:F.Members.Add('old')
+        InModuleScope ExLic.Engine {
+            Save-ExLicUserState @{ id = 'old'; upn = 'old@contoso.test'; state = 'Added'; source = 'App'; approvedBy = 'admin@contoso.test'; remediationStep = ''; classification = ''; reasons = @() }
+        }
+        Set-FakeDuplicate 'old'
+        Invoke-Run Monitor
+        $s = Get-FakeState 'old'
+        $s.state | Should -Be 'NeedsReview'
+        $s.classification | Should -Be 'Uncertain'
+        $s.approvedBy | Should -BeNullOrEmpty
+    }
+
     It 'respects batch size and the daily maximum' {
         Set-FakeSettings @{ batchSize = 2; maxPerDay = 3 }
         $ids = 'a', 'b', 'c', 'd', 'e'

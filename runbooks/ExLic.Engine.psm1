@@ -479,13 +479,25 @@ function Save-ExLicStatus {
     $null = Set-ExLicEntity 'config' (ConvertTo-ExLicRow 'config' 'status' $Status)
 }
 
+function Repair-ExLicUserState {
+    <# An approval belongs to one cleanup. Earlier versions kept it afterwards, which stopped monitoring. #>
+    param($Record)
+    if ($Record -and $Record.approvedBy -and -not $Record.remediationStep -and $Record.state -ne 'Duplicate') { Clear-ExLicApproval $Record }
+    $Record
+}
+
+function Clear-ExLicApproval {
+    param($Record)
+    $Record.approvedBy = ''; $Record.approval = $null
+}
+
 function Get-ExLicUserState {
     param([string]$Id)
-    ConvertFrom-ExLicRow (Get-ExLicEntity 'users' 'user' $Id)
+    Repair-ExLicUserState (ConvertFrom-ExLicRow (Get-ExLicEntity 'users' 'user' $Id))
 }
 
 function Get-ExLicUserStates {
-    @(Get-ExLicEntities 'users' "PartitionKey eq 'user'") | ForEach-Object { ConvertFrom-ExLicRow $_ } | Where-Object { $_ }
+    @(Get-ExLicEntities 'users' "PartitionKey eq 'user'") | ForEach-Object { Repair-ExLicUserState (ConvertFrom-ExLicRow $_) } | Where-Object { $_ }
 }
 
 function Save-ExLicUserState {
@@ -1010,7 +1022,8 @@ function Update-ExLicMember {
         }
         Save-ExLicUserState $record
     }
-    if ($record.remediationStep -or $record.approvedBy -or $record.state -eq 'Kept') { return }
+    # A pending or running cleanup is left to the remediation phase.
+    if ($record.remediationStep -or ($record.approvedBy -and $record.state -eq 'Duplicate') -or $record.state -eq 'Kept') { return }
     if ($OnlyIds -and $OnlyIds -notcontains $record.id) { return }
     if (-not $OnlyIds -and -not (Test-ExLicUserDue -State $record -Settings $Settings -NowUtc $Now)) { return }
     Update-ExLicLock
@@ -1109,7 +1122,7 @@ function New-ExLicEvidence {
 function Set-ExLicNeedsReview {
     param($Record, $Reason)
     $before = @{ state = $Record.state; step = $Record.remediationStep }
-    $Record.state = 'NeedsReview'; $Record.reasons = @($Reason); $Record.remediationStep = ''; $Record.approvedBy = ''; $Record.approval = $null
+    $Record.state = 'NeedsReview'; $Record.reasons = @($Reason); $Record.remediationStep = ''; Clear-ExLicApproval $Record
     Save-ExLicUserState $Record
     Write-ExLicAudit -Action 'RemediationStopped' -Target $Record -Result 'Skipped' -Before $before -After @{ state = 'NeedsReview' } -Details $Reason.message
 }
@@ -1244,7 +1257,7 @@ function Invoke-ExLicRemediationStep {
             $restored = if (Test-ExLicGuid $Record.baselineExchangeGuid) { Test-ExLicExpectedMailUser -Mailbox $mbx -Record $Record }
             else { $mbx.recipientType -eq 'MailUser' -and [string]$mbx.exchangeGuid -ne [string]$Record.evidence.currentGuid }
             if (-not $restored) { return $false }
-            $Record.remediationStep = ''; $Record.state = 'Remediated'; $Record.blockReadd = $true
+            $Record.remediationStep = ''; $Record.state = 'Remediated'; $Record.blockReadd = $true; Clear-ExLicApproval $Record
             $Record.remediatedUtc = (Get-ExLicNow).ToString('o'); $Record.exchangeGuid = $mbx.exchangeGuid; $Record.recipientType = $mbx.recipientType
             $Record.reasons = @((New-ExLicReason BlockedAfterRemediation))
             Save-ExLicUserState $Record
@@ -1358,6 +1371,7 @@ function Invoke-ExLicRequest {
                 $record.state = 'Queued'; $record.source = 'App'; $record.queuedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @(); $record.retryAfterUtc = ''
                 Add-ExLicKnownGuid $record $record.baselineExchangeGuid
                 $record.baselineExchangeGuid = ''; $record.removedByEngine = $false; $record.remediationStartedUtc = ''
+                Clear-ExLicApproval $record
                 Save-ExLicUserState $record
                 Write-ExLicAudit -Action 'Queued' -Target $record -Before @{ state = $before } -After @{ state = 'Queued' } @actor
                 $queued++
@@ -1380,6 +1394,7 @@ function Invoke-ExLicRequest {
                 if (-not $record -or $record.state -notin 'Remediated', 'Blocked') { continue }
                 $before = @{ state = $record.state; blockReadd = $record.blockReadd }
                 $record.blockReadd = $false; $record.state = 'Removed'; $record.reasons = @(); $record.classification = ''
+                Clear-ExLicApproval $record
                 Save-ExLicUserState $record
                 Write-ExLicAudit -Action 'BlockCleared' -Target $record -Before $before -After @{ state = 'Removed'; blockReadd = $false } @actor
             }
