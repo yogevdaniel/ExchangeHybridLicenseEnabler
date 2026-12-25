@@ -119,7 +119,9 @@
     "UserContent": { "message": "התיבה מכילה תוכן של המשתמש ({0} פריטים).", "fix": "יש לייצא או להעביר את התוכן לפני אישור המחיקה." },
     "Duplicate": { "message": "נוצרה תיבת ענן חדשה עם GUID שונה וללא תוכן של המשתמש.", "fix": "ניתן להסיר את הכפילות בבטחה." },
     "RemediationTimeout": { "message": "התיקון לא הסתיים בזמן (שלב {0}).", "fix": "יש לבדוק את המשתמש ב-Exchange Online ולאשר שוב." },
-    "ApprovalRequired": { "message": "מצב התיקון מחייב אישור.", "fix": "מנהל יכול לאשר את המחיקה בתור לסקירה." }
+    "ApprovalRequired": { "message": "מצב התיקון מחייב אישור.", "fix": "מנהל יכול לאשר את המחיקה בתור לסקירה." },
+    "EvidenceChanged": { "message": "התיבה השתנתה לאחר שנסקרה ({0}).", "fix": "יש לסקור את הראיות העדכניות לפני אישור חוזר." },
+    "ApprovalExpired": { "message": "תוקף האישור פג לפני שהמחיקה התחילה.", "fix": "יש לסקור את התיבה ולאשר שוב." }
   },
   "alerts": {
     "Paused": "ההוספות מושהות: {0}",
@@ -355,7 +357,9 @@
     "UserContent": "קיים תוכן משתמש",
     "Duplicate": "תיבה כפולה",
     "RemediationTimeout": "תם זמן התיקון",
-    "ApprovalRequired": "נדרש אישור"
+    "ApprovalRequired": "נדרש אישור",
+    "EvidenceChanged": "שונה לאחר הסקירה",
+    "ApprovalExpired": "פג תוקף האישור"
   },
   "evidence": {
     "captured": "מועד איסוף",

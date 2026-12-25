@@ -119,7 +119,9 @@
     "UserContent": { "message": "The mailbox contains user content ({0} items).", "fix": "Export or move the content before approving deletion." },
     "Duplicate": { "message": "A new cloud mailbox with a different GUID and no user content was created.", "fix": "The duplicate can be removed safely." },
     "RemediationTimeout": { "message": "Remediation did not finish in time (step {0}).", "fix": "Check the user in Exchange Online, then approve again." },
-    "ApprovalRequired": { "message": "Remediation mode requires approval.", "fix": "An Admin can approve the deletion in the review queue." }
+    "ApprovalRequired": { "message": "Remediation mode requires approval.", "fix": "An Admin can approve the deletion in the review queue." },
+    "EvidenceChanged": { "message": "The mailbox changed after it was reviewed ({0}).", "fix": "Review the new evidence before approving again." },
+    "ApprovalExpired": { "message": "The approval expired before the deletion could start.", "fix": "Review the mailbox and approve again." }
   },
   "alerts": {
     "Paused": "Additions are paused: {0}",
@@ -355,7 +357,9 @@
     "UserContent": "Has user content",
     "Duplicate": "Duplicate mailbox",
     "RemediationTimeout": "Remediation timed out",
-    "ApprovalRequired": "Approval required"
+    "ApprovalRequired": "Approval required",
+    "EvidenceChanged": "Changed after review",
+    "ApprovalExpired": "Approval expired"
   },
   "evidence": {
     "captured": "Captured",

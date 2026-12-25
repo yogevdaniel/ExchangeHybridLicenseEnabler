@@ -60,6 +60,8 @@ stateDiagram-v2
 `Evidence` → `RemoveFromGroup` → `VerifyNoOtherPlan` → `Delicensing` → `WaitForMailUser` → `ClearPreviousInfo` → `Verify`.
 Each step is idempotent and saved before the next one. Safety checks (migration, baseline, hold, content) are repeated before destructive steps. Approval never overrides a hold or migration.
 
+An approval covers only what the Admin reviewed: if the mailbox GUID changed or it holds more user items, the deletion is refused and the user returns to review with new evidence. An approval expires if the deletion has not started within 24 hours.
+
 ## Duplicate classification
 
 | Condition | Result |

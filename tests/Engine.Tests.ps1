@@ -40,6 +40,13 @@ BeforeAll {
         "requests|req|$key"
     }
 
+    # Approval payload as the web app sends it: the values the Admin saw on the review card.
+    function New-Approval {
+        param([string]$Id, [string]$Upn = "$Id@contoso.test")
+        $e = (Get-FakeState $Id).evidence
+        @{ id = $Id; confirmUpn = $Upn; mailboxGuid = $e.currentGuid; userItems = $e.userItems; capturedUtc = $e.capturedUtc }
+    }
+
     function Get-FakeResult { param($Key) InModuleScope ExLic.Engine -Parameters @{ r = $global:F.Tables[$Key] } { param($r) ConvertFrom-ExLicRow $r } }
     function Get-FakeState { param($Id) InModuleScope ExLic.Engine -Parameters @{ i = $Id } { param($i) Get-ExLicUserState $i } }
     function Invoke-Run { param($Action = 'Scheduled') InModuleScope ExLic.Engine -Parameters @{ a = $Action } { param($a) Initialize-ExLicContext -StorageAccount 'fake' -ManagedGroupId $global:F.Group; Invoke-ExLicRun -Action $a } | Out-Null }
@@ -97,6 +104,7 @@ Describe 'Engine scenarios' {
         Mock -ModuleName ExLic.Engine Get-ExLicGroupMembers { foreach ($id in @($global:F.Members)) { $global:F.Users[$id].user } }
         Mock -ModuleName ExLic.Engine Add-ExLicGroupMember { $null = $global:F.Members.Add($UserId); $global:F.Added.Add($UserId) }
         Mock -ModuleName ExLic.Engine Remove-ExLicGroupMember {
+            if ($global:F.FailRemove) { throw 'simulated Graph failure' }
             if ($global:F.Members.Remove($UserId)) {
                 $global:F.Removed.Add($UserId)
                 $m = $global:F.Users[$UserId].mbx
@@ -195,7 +203,7 @@ Describe 'Engine scenarios' {
             $global:F.Users.hold.mbx.litigationHold = $true
             Invoke-Run
             (Get-FakeState 'hold').state | Should -Be 'NeedsReview'
-            $req = Add-FakeRequest -Type Approve -Payload @{ id = 'hold'; confirmUpn = 'hold@contoso.test' }
+            $req = Add-FakeRequest -Type Approve -Payload (New-Approval 'hold')
             Invoke-Run
             (Get-FakeResult $req).status | Should -Be 'Failed'
             $global:F.Removed | Should -BeNullOrEmpty
@@ -244,13 +252,74 @@ Describe 'Engine scenarios' {
             Set-FakeDuplicate 'mail'
             $global:F.Users.mail.content.hasUserContent = $true
             Invoke-Run
-            $bad = Add-FakeRequest -Type Approve -Payload @{ id = 'mail'; confirmUpn = 'other@contoso.test' }
+            $bad = Add-FakeRequest -Type Approve -Payload (New-Approval 'mail' -Upn 'other@contoso.test')
             Invoke-Run
             (Get-FakeResult $bad).status | Should -Be 'Failed'
             $global:F.Removed | Should -BeNullOrEmpty
-            Add-FakeRequest -Type Approve -Payload @{ id = 'mail'; confirmUpn = 'mail@contoso.test' } | Out-Null
+            Add-FakeRequest -Type Approve -Payload (New-Approval 'mail') | Out-Null
             Invoke-Run
             (Get-FakeState 'mail').state | Should -Be 'Remediated'
+        }
+
+        It 'E5: refuses an approval when mail arrived after the Admin reviewed an empty mailbox' {
+            Set-FakeSettings @{ mode = 'ApprovalRequired' }
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $approval = New-Approval 'dup'
+            $global:F.Users.dup.content = @{ hasUserContent = $true; userItems = 5000; totalItems = 5003; totalSize = '2 GB'; folders = @('/Inbox=5000') }
+            $req = Add-FakeRequest -Type Approve -Payload $approval
+            Invoke-Run
+            (Get-FakeResult $req).status | Should -Be 'Failed'
+            (Get-FakeResult $req).result.error | Should -Match 'changed after it was reviewed'
+            $global:F.Removed | Should -BeNullOrEmpty
+            $s = Get-FakeState 'dup'
+            $s.state | Should -Be 'NeedsReview'
+            $s.evidence.userItems | Should -Be 5000
+        }
+
+        It 'E5: refuses an approval for a different mailbox than the one reviewed' {
+            Set-FakeSettings @{ mode = 'ApprovalRequired' }
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $approval = New-Approval 'dup'
+            Set-FakeDuplicate 'dup'
+            $req = Add-FakeRequest -Type Approve -Payload $approval
+            Invoke-Run
+            (Get-FakeResult $req).status | Should -Be 'Failed'
+            $global:F.Removed | Should -BeNullOrEmpty
+        }
+
+        It 'E5: re-checks the reviewed values before removing from the group' {
+            Set-FakeSettings @{ mode = 'ApprovalRequired' }
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $approval = New-Approval 'dup'
+            $global:F.ContentCalls = 0
+            Mock -ModuleName ExLic.Engine Get-ExLicMailboxContent {
+                $global:F.ContentCalls++
+                if ($global:F.ContentCalls -gt 1) { [pscustomobject]@{ hasUserContent = $true; userItems = 12; totalItems = 15; totalSize = '1 MB'; folders = @() } }
+                else { [pscustomobject](Find-FakeUser $Identity).content }
+            }
+            Add-FakeRequest -Type Approve -Payload $approval | Out-Null
+            Invoke-Run
+            $global:F.Removed | Should -BeNullOrEmpty
+            (Get-FakeState 'dup').state | Should -Be 'NeedsReview'
+        }
+
+        It 'E5: an approval that could not start within 24 hours expires' {
+            Set-FakeSettings @{ mode = 'ApprovalRequired' }
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $global:F.FailRemove = $true
+            Add-FakeRequest -Type Approve -Payload (New-Approval 'dup') | Out-Null
+            Invoke-Run
+            $global:F.FailRemove = $false
+            $global:F.Now = $global:F.Now.AddHours(25)
+            Invoke-Run
+            $global:F.Removed | Should -BeNullOrEmpty
+            $s = Get-FakeState 'dup'
+            $s.state | Should -Be 'NeedsReview'
+            $s.reasons.code | Should -Contain 'ApprovalExpired'
         }
 
         It 'E1: a renamed user whose old address was reused never affects the other person' {

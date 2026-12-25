@@ -10,7 +10,7 @@ import { atLeast, highestRole, type Principal, type VerifyToken } from './auth.t
 import { AUDIT_CAP, type Repo, type StoredRequest } from './repo.ts';
 import type { Directory, Jobs } from './services.ts';
 import { HttpError, rateLimit } from './security.ts';
-import { guid, ids, intInRange, oneOf, query, REQUEST_ID, text, upns } from './validate.ts';
+import { guid, ids, intInRange, oneOf, query, REQUEST_ID, text, upns, wholeNumber } from './validate.ts';
 
 export interface ApiDeps {
   verifyToken: VerifyToken;
@@ -223,7 +223,17 @@ export function createApiRouter({ verifyToken, repo, jobs, directory, now }: Api
     const confirmUpn = text(req.body?.confirmUpn, 'confirmUpn', 320, 1);
     const record = await reviewable(req.params.id);
     if (confirmUpn !== record.upn) throw new HttpError(400, 'upnMismatch', 'The user principal name does not match');
-    await submit(res, 'Approve', { id: record.id, confirmUpn });
+    // The engine refuses to delete anything that changed since the Admin looked at this evidence.
+    const seen = req.body?.evidence;
+    if (record.evidence && !seen) throw new HttpError(400, 'invalidInput', 'The reviewed evidence is missing; reload the page');
+    const reviewed = seen
+      ? {
+        mailboxGuid: guid(seen.currentGuid, 'evidence.currentGuid'),
+        userItems: wholeNumber(seen.userItems ?? 0, 'evidence.userItems'),
+        capturedUtc: text(seen.capturedUtc, 'evidence.capturedUtc', 64),
+      }
+      : {};
+    await submit(res, 'Approve', { id: record.id, confirmUpn, ...reviewed });
   });
 
   api.post('/review/:id/reject', requireRole('Admin'), async (req, res) => {

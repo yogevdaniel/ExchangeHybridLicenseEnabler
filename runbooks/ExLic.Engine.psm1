@@ -81,7 +81,12 @@ $script:ReasonText = @{
     Duplicate               = @('A new cloud mailbox with a different GUID and no user content was created.', '')
     RemediationTimeout      = @('Remediation did not finish in time (step {0}).', 'Check the user in Exchange Online, then approve again.')
     ApprovalRequired        = @('Remediation mode requires approval.', 'An Admin can approve the deletion in the review queue.')
+    EvidenceChanged         = @('The mailbox changed after it was reviewed ({0}).', 'Review the new evidence before approving again.')
+    ApprovalExpired         = @('The approval expired before the deletion could start.', 'Review the mailbox and approve again.')
 }
+
+# A deletion must start within this time after an Admin approves it.
+$script:ApprovalLifetimeHours = 24
 
 function New-ExLicReason {
     param([Parameter(Mandatory)][string]$Code, [object[]]$Arguments = @())
@@ -959,7 +964,7 @@ function New-ExLicEvidence {
 function Set-ExLicNeedsReview {
     param($Record, $Reason)
     $before = @{ state = $Record.state; step = $Record.remediationStep }
-    $Record.state = 'NeedsReview'; $Record.reasons = @($Reason); $Record.remediationStep = ''; $Record.approvedBy = ''
+    $Record.state = 'NeedsReview'; $Record.reasons = @($Reason); $Record.remediationStep = ''; $Record.approvedBy = ''; $Record.approval = $null
     Save-ExLicUserState $Record
     Write-ExLicAudit -Action 'RemediationStopped' -Target $Record -Result 'Skipped' -Before $before -After @{ state = 'NeedsReview' } -Details $Reason.message
 }
@@ -973,7 +978,17 @@ function Test-ExLicRemediationSafety {
     if ($result.classification -eq 'Migrated') { return $result.reasons[0] }
     $hold = @($result.reasons | Where-Object { $_.code -eq 'Hold' })
     if ($hold.Count) { return $hold[0] }
-    if (-not $Record.approvedBy -and $result.classification -ne 'Duplicate') { return $result.reasons[0] }
+    if (-not $Record.approvedBy) {
+        if ($result.classification -ne 'Duplicate') { return $result.reasons[0] }
+        return $null
+    }
+    # An approval covers only what the Admin saw.
+    $seen = $Record.approval
+    if (-not $seen) { return New-ExLicReason ApprovalExpired }
+    if ([string]$Facts.mailbox.exchangeGuid -ne $seen.mailboxGuid) { return New-ExLicReason EvidenceChanged @('a different mailbox GUID') }
+    if (-not $Facts.content -or [int]$Facts.content.userItems -gt [int]$seen.userItems) {
+        return New-ExLicReason EvidenceChanged @("user items: $($Facts.content.userItems), reviewed: $($seen.userItems)")
+    }
     $null
 }
 
@@ -1070,6 +1085,13 @@ function Invoke-ExLicRemediation {
     $records = @(Get-ExLicUserStates | Where-Object { $_.remediationStep -or $_.state -eq 'Duplicate' })
     foreach ($record in $records) {
         $approved = [bool]$record.approvedBy
+        if ($approved -and -not $record.removedByEngine) {
+            $approvedUtc = $record.approval.approvedUtc
+            if (-not $approvedUtc -or ((Get-ExLicNow) - ([datetime]$approvedUtc).ToUniversalTime()).TotalHours -gt $script:ApprovalLifetimeHours) {
+                Set-ExLicNeedsReview $record (New-ExLicReason ApprovalExpired)
+                continue
+            }
+        }
         if (-not $approved -and ($Settings.mode -ne 'Auto' -or $Status.paused)) { continue }
         Update-ExLicLock
         try {
@@ -1180,13 +1202,21 @@ function Invoke-ExLicRequest {
         'Approve' {
             $record = Get-ExLicUserState $p.id
             if (-not $record -or $record.state -ne 'NeedsReview') { throw 'The user is not waiting for review.' }
+            if (-not (Test-ExLicGuid $p.mailboxGuid)) { throw 'The approval does not include the reviewed evidence. Recheck the user, reload the page and approve again.' }
             $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
             if ($facts.user) { $record.upn = [string]$facts.user.userPrincipalName }
             if ([string]$p.confirmUpn -ne $record.upn) { Save-ExLicUserState $record; throw 'The typed user principal name does not match.' }
             $record.approvedBy = [string]$Request.requestedBy
+            $record.approval = @{ mailboxGuid = [string]$p.mailboxGuid; userItems = [int]$p.userItems; capturedUtc = [string]$p.capturedUtc; approvedUtc = (Get-ExLicNow).ToString('o') }
             $problem = Test-ExLicRemediationSafety -Facts $facts -Record $record -Settings $Settings
             if ($problem) {
-                $record.approvedBy = ''
+                $record.approvedBy = ''; $record.approval = $null
+                if ($problem.code -eq 'EvidenceChanged') {
+                    # Show the Admin what the mailbox looks like now.
+                    $record.evidence = New-ExLicEvidence -Facts $facts -Record $record
+                    $record.reasons = @($problem)
+                    Save-ExLicUserState $record
+                }
                 Write-ExLicAudit -Action 'ApprovalRefused' -Target $record -Result 'Denied' -Details $problem.message @actor
                 throw "Deletion refused: $($problem.message)"
             }

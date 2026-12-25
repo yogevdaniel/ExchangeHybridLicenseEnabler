@@ -137,6 +137,19 @@ describe('engine requests', () => {
     expect(res.status).toBe(202);
     expect((await requests())[0].data).toMatchObject({ type: 'Approve', requestedByRole: 'Admin', payload: { id: USER_ID, confirmUpn: 'user1@contoso.com' } });
   });
+  it('passes the evidence the Admin reviewed to the engine and requires it when there is evidence', async () => {
+    const record = { id: USER_ID, upn: 'user1@contoso.com', displayName: 'User One', state: 'NeedsReview', source: 'App', reasons: [],
+      evidence: { capturedUtc: '2026-12-25T10:00:00Z', currentGuid: ADMIN_ID, userItems: 3 } };
+    store.upsert('users', toRow('user', USER_ID, record, { state: 'NeedsReview', upn: record.upn }));
+    const missing = await call('POST', `/api/review/${USER_ID}/approve`, 'Admin', { confirmUpn: record.upn });
+    expect(missing.body.error.code).toBe('invalidInput');
+    expect(await requests()).toHaveLength(0);
+    const res = await call('POST', `/api/review/${USER_ID}/approve`, 'Admin', { confirmUpn: record.upn, evidence: record.evidence });
+    expect(res.status).toBe(202);
+    expect((await requests())[0].data.payload).toEqual({
+      id: USER_ID, confirmUpn: record.upn, mailboxGuid: ADMIN_ID, userItems: 3, capturedUtc: '2026-12-25T10:00:00Z',
+    });
+  });
 });
 
 describe('settings', () => {

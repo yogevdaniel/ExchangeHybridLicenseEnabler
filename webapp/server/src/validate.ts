@@ -48,6 +48,11 @@ export function oneOf<T extends string>(value: unknown, allowed: readonly T[], n
   return value as T;
 }
 
+export function wholeNumber(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw bad('invalidInput', `${name} must be a whole number`);
+  return value;
+}
+
 export function intInRange(value: unknown, fallback: number, min: number, max: number): number {
   const n = Number.parseInt(query(value), 10);
   return Number.isNaN(n) ? fallback : Math.min(max, Math.max(min, n));

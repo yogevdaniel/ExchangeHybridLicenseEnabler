@@ -69,7 +69,16 @@ export default function ReviewPage() {
       )}
 
       {approving && <ApproveDialog user={approving} onClose={() => setApproving(undefined)}
-        onApprove={(confirmUpn) => void send(approving, 'approve', { confirmUpn })} />}
+        onApprove={(confirmUpn) => void send(approving, 'approve', {
+          confirmUpn,
+          ...(approving.evidence && {
+            evidence: {
+              currentGuid: approving.evidence.currentGuid,
+              userItems: approving.evidence.userItems ?? 0,
+              capturedUtc: approving.evidence.capturedUtc,
+            },
+          }),
+        })} />}
 
       <ConfirmDialog open={!!keeping} title={t('review.keepTitle')} body={t('review.keepBody')} confirmLabel={t('review.keep')}
         onConfirm={() => keeping && void send(keeping, 'reject', { note })} onClose={() => setKeeping(undefined)}>
