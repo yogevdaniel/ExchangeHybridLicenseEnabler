@@ -14,6 +14,7 @@ $script:Ctx = @{
     LockETag           = $null
     RunDeletions       = 0
     UserErrors         = 0
+    SeenRequests       = @{}
 }
 
 # Service plans that provision a mailbox. Foundation, Analytics and Archive plans do not.
@@ -100,6 +101,10 @@ $script:MaxDeletionsPerDay = 20
 $script:TemporaryReasons = @('CheckFailed', 'NoSeat')
 $script:RetryAfterMinutes = 60
 $script:MaxConsecutiveCheckFailures = 3
+
+# Web requests: give up after this many attempts, and store preflight results this many per row.
+$script:MaxRequestAttempts = 3
+$script:ResultRowSize = 50
 
 function New-ExLicReason {
     param([Parameter(Mandatory)][string]$Code, [object[]]$Arguments = @())
@@ -1488,13 +1493,38 @@ function Invoke-ExLicRequest {
     }
 }
 
+function Save-ExLicRequest {
+    param([string]$RowKey, $Request)
+    $null = Set-ExLicEntity 'requests' (ConvertTo-ExLicRow 'req' $RowKey $Request @{ status = $Request.status })
+}
+
+function Save-ExLicRequestResult {
+    <# A large preflight result does not fit in one table entity, so its items are stored in separate rows. #>
+    param([string]$RowKey, $Request)
+    if ($Request.result -is [System.Collections.IDictionary] -and $Request.result.Contains('items')) {
+        $items = @($Request.result.items)
+        $chunks = [math]::Ceiling($items.Count / $script:ResultRowSize)
+        for ($i = 0; $i -lt $chunks; $i++) {
+            $part = @($items | Select-Object -Skip ($i * $script:ResultRowSize) -First $script:ResultRowSize)
+            $null = Set-ExLicEntity 'requests' (ConvertTo-ExLicRow 'res' "$RowKey-$i" @{ items = $part })
+        }
+        $Request.result = @{ itemChunks = [int]$chunks }
+    }
+    Save-ExLicRequest -RowKey $RowKey -Request $Request
+}
+
 function Invoke-ExLicPendingRequests {
     param($Settings, $Status)
-    $rows = @(Get-ExLicEntities 'requests' "PartitionKey eq 'req' and status eq 'Pending'")
+    $rows = @(Get-ExLicEntities 'requests' "PartitionKey eq 'req' and status eq 'Pending'" | Where-Object { -not $script:Ctx.SeenRequests[$_.RowKey] })
     foreach ($row in ($rows | Sort-Object { $_.RowKey })) {
+        $script:Ctx.SeenRequests[$row.RowKey] = $true
         $request = ConvertFrom-ExLicRow $row
         Update-ExLicLock
+        # Counted before processing, so a job that dies partway cannot repeat a request forever.
+        $request.attempts = [int]$request.attempts + 1
         try {
+            if ($request.attempts -gt $script:MaxRequestAttempts) { throw "The request did not complete after $($script:MaxRequestAttempts) attempts." }
+            Save-ExLicRequest -RowKey $row.RowKey -Request $request
             $result = Invoke-ExLicRequest -Request $request -Settings $Settings -Status $Status
             $outcome = 'Done'
         } catch {
@@ -1506,7 +1536,13 @@ function Invoke-ExLicPendingRequests {
         $request.completedUtc = (Get-ExLicNow).ToString('o')
         $request.result = $result
         $request.runId = $script:Ctx.RunId
-        $null = Set-ExLicEntity 'requests' (ConvertTo-ExLicRow 'req' $row.RowKey $request @{ status = $outcome })
+        try { Save-ExLicRequestResult -RowKey $row.RowKey -Request $request }
+        catch {
+            Write-Warning "The result of request $($row.RowKey) could not be saved: $($_.Exception.Message)"
+            $request.status = 'Failed'; $request.result = @{ error = "The result could not be saved: $($_.Exception.Message)" }
+            try { Save-ExLicRequest -RowKey $row.RowKey -Request $request }
+            catch { Write-Warning "Request $($row.RowKey) stays pending: $($_.Exception.Message)" }
+        }
     }
     $rows.Count
 }
@@ -1558,6 +1594,7 @@ function Invoke-ExLicRun {
     if (-not (Enter-ExLicLock)) { Write-Warning 'Another run holds the lock; nothing was done.'; return }
     $script:Ctx.RunDeletions = 0
     $script:Ctx.UserErrors = 0
+    $script:Ctx.SeenRequests = @{}
     $settings = $null; $status = $null
     try {
         $settings = Get-ExLicSettings

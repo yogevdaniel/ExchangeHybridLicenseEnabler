@@ -760,6 +760,42 @@ Describe 'Engine scenarios' {
         $global:F.Removed | Should -BeNullOrEmpty
     }
 
+    It 'E11: a large preflight result is stored in separate rows' {
+        $ids = 1..60 | ForEach-Object { "u$_" }
+        foreach ($id in $ids) { $null = New-FakeUser -Id $id }
+        $req = Add-FakeRequest -Type Preflight -Payload @{ ids = $ids } -Role Operator
+        Invoke-Run ProcessRequests
+        $r = Get-FakeResult $req
+        $r.status | Should -Be 'Done'
+        $r.result.itemChunks | Should -Be 2
+        $key = ($req -split '\|')[2]
+        @(0..1 | ForEach-Object { (Get-FakeResult "requests|res|$key-$_").items }).Count | Should -Be 60
+    }
+
+    It 'E11: a result that cannot be saved does not fail the run' {
+        $null = New-FakeUser -Id 'a'
+        $req = Add-FakeRequest -Type Preflight -Payload @{ ids = @('a') } -Role Operator
+        Mock -ModuleName ExLic.Engine Set-ExLicEntity { throw 'EntityTooLarge' } -ParameterFilter { $Table -eq 'requests' -and $Entity.status -eq 'Done' }
+        Invoke-Run ProcessRequests
+        $r = Get-FakeResult $req
+        $r.status | Should -Be 'Failed'
+        $r.result.error | Should -Match 'EntityTooLarge'
+    }
+
+    It 'E11: a request that never completes is marked Failed after 3 attempts' {
+        $null = New-FakeUser -Id 'a'
+        $req = Add-FakeRequest -Type Queue -Payload @{ ids = @('a') } -Role Operator
+        $global:F.FailResultSave = $true
+        Mock -ModuleName ExLic.Engine Set-ExLicEntity { throw 'storage down' } -ParameterFilter { $global:F.FailResultSave -and $Table -eq 'requests' -and $Entity.status -ne 'Pending' }
+        1..3 | ForEach-Object { Invoke-Run ProcessRequests }
+        (Get-FakeResult $req).attempts | Should -Be 3
+        $global:F.FailResultSave = $false
+        Invoke-Run ProcessRequests
+        $r = Get-FakeResult $req
+        $r.status | Should -Be 'Failed'
+        $r.result.error | Should -Match '3 attempts'
+    }
+
     It 'respects batch size and the daily maximum' {
         Set-FakeSettings @{ batchSize = 2; maxPerDay = 3 }
         $ids = 'a', 'b', 'c', 'd', 'e'

@@ -133,6 +133,11 @@ export function createRepo(store: TableStore, now: () => Date = () => new Date()
       const row = await store.get('requests', 'req', rowKey);
       const data = fromRow<StoredRequest>(row);
       if (!data) return null;
+      const result = data.result as { itemChunks?: number } | undefined;
+      if (result?.itemChunks) {
+        const rows = await Promise.all(Array.from({ length: Number(result.itemChunks) }, (_, i) => store.get('requests', 'res', `${rowKey}-${i}`)));
+        data.result = { ...result, items: rows.flatMap((r) => list(fromRow<{ items: unknown }>(r)?.items)) };
+      }
       return { ...data, status: (str(row!.status) || data.status) as StoredRequest['status'] };
     },
   };

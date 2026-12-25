@@ -111,6 +111,16 @@ describe('engine requests', () => {
     expect(view.body).toMatchObject({ status: 'Pending', jobStatus: 'Running', type: 'Queue' });
   });
 
+  it('returns a preflight result that the engine stored in separate rows', async () => {
+    const id = '20261225120000000-abcdef12';
+    store.upsert('requests', toRow('req', id, { type: 'Preflight', status: 'Done', result: { itemChunks: 2 } }, { status: 'Done' }));
+    store.upsert('requests', toRow('res', `${id}-0`, { items: [{ id: 'a' }, { id: 'b' }] }));
+    // PowerShell can write a single element instead of an array.
+    store.upsert('requests', toRow('res', `${id}-1`, { items: { id: 'c' } }));
+    const view = await call('GET', `/api/requests/${id}`, 'Operator');
+    expect(view.body.result.items.map((i: { id: string }) => i.id)).toEqual(['a', 'b', 'c']);
+  });
+
   it('keeps the request when the job cannot start', async () => {
     failJobs = true;
     const res = await call('POST', '/api/users/actions', 'Operator', { action: 'recheck', ids: [USER_ID] });
