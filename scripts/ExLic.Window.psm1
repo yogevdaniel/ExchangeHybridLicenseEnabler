@@ -275,7 +275,8 @@ function Show-ExLicQuestion {
     $t = $script:W.Text
     $choices = if ($Message.type -eq 'confirm') { 'no', 'yes' } else { $Message.choices }
     $label = @{ yes = $t.Yes; no = $t.No } + $t.choices
-    $slots = @{ yes = 'Primary'; retry = 'Primary'; no = 'Secondary'; cancel = 'Secondary'; deviceCode = 'Extra'; continueWithoutFile = 'Extra' }
+    # The primary button also answers the Enter key, so it is never the one that grants something.
+    $slots = @{ no = 'Primary'; yes = 'Secondary'; retry = 'Primary'; cancel = 'Secondary'; deviceCode = 'Extra'; continueWithoutFile = 'Extra' }
     $script:W.Choices = @{}
     $buttons = foreach ($choice in $choices) {
         $script:W.Choices[$slots[$choice]] = $choice

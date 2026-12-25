@@ -115,7 +115,7 @@ BeforeAll {
                     & $press 'Primary'
                 }
             }
-            'Question' { & $shot '5-question'; $r.Question = $ui.Intro.Text; & $press 'Primary' }
+            'Question' { & $shot '5-question'; $r.Question = $ui.Intro.Text; $r.EnterKey = $w.Choices.Primary; & $press 'Secondary' }
             'Progress' {
                 if ($w.Installing) {
                     & $shot '6-installing'
@@ -162,10 +162,21 @@ Describe 'N3: setup window' -Skip:$script:NoWindow {
         $r.Second | Should -Be 'install'
         $r.Broad | Should -Be 'yes'
         $r.Question | Should -Match 'Grant it anyway'
+        $r.EnterKey | Should -Be 'no'
         $r.Failure | Should -Match 'could not be assigned'
         $r.StepNames | Should -Contain 'Resource providers and resource group, done'
         $r.Finish | Should -Match 'storage: ok'
         $r.Runs | Should -Be 2
+    }
+
+    It 'runs the real deployment module in the background and reports a cancelled setup' {
+        $config = Join-Path $TestDrive 'broken.json'
+        Set-Content -LiteralPath $config -Value "{`n  `"location`": oops`n}"
+        $record = [hashtable]::Synchronized(@{ Shots = @() })
+        $options = @{ Root = $script:Root; Record = $record; ConfigFile = $config; LogPath = (Join-Path $TestDrive 'setup.log') }
+        Show-ExLicSetupWindow -Options $options -OnTick $script:Person | Should -Be 'cancelled'
+        $record.Question | Should -Match 'line 2'
+        Get-Content (Join-Path $TestDrive 'setup.log') -Raw | Should -Match 'not valid JSON'
     }
 
     It 'stops at a safe point when it is closed during the installation' {

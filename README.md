@@ -57,6 +57,10 @@ _Shown with fictitious demo data._
 
 ![Rollout wizard](docs/images/rollout.png)
 
+| Setup window | Guide inside the app (Hebrew) |
+|---|---|
+| ![Setup window](docs/images/setup.png) | ![Guide](docs/images/guide.png) |
+
 ## Built with
 
 PowerShell 7.4 on Azure Automation, Azure App Service (React, Fluent UI v9, Node), Azure Storage tables, Bicep, Microsoft Graph and Exchange Online PowerShell. Managed identities only, with no stored secrets or shared keys. See [Architecture](docs/ARCHITECTURE.md).
