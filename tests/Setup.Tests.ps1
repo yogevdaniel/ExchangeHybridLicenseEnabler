@@ -24,7 +24,7 @@ Describe 'N1: release package' {
         $root = Split-Path $PSScriptRoot -Parent
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\New-ExLicRelease.ps1'), [ref]$null, [ref]$null)
         $assignment = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($n.Left)" -eq '$items' }, $true)
-        $items = @(Invoke-Expression $assignment.Right.Extent.Text) -replace '\\', '/'
+        $items = @($assignment.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true).Value) -replace '\\', '/'
         $items | Should -Contain 'ExLic.config.json'
         foreach ($script in Get-ChildItem (Join-Path $root 'scripts') -File | Where-Object Name -ne 'New-ExLicRelease.ps1') {
             $items | Should -Contain "scripts/$($script.Name)"
