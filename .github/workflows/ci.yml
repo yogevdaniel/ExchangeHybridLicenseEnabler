@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Pester and PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+      - name: Tests
+        shell: pwsh
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          $r = Invoke-Pester tests -PassThru -Output Detailed
+          if ($r.Result -ne 'Passed') { exit 1 }
+      - name: ScriptAnalyzer
+        shell: pwsh
+        run: |
+          $issues = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1)
+          $issues | Format-Table RuleName, ScriptName, Line, Message -AutoSize -Wrap
+          if ($issues.Count) { exit 1 }
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webapp
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+      - name: webapp/dist matches the sources
+        run: |
+          changed="$(git diff --ignore-space-at-eol --name-only -- dist; git ls-files --others --exclude-standard -- dist)"
+          if [ -n "$changed" ]; then echo "Run 'npm run build' and commit webapp/dist:"; echo "$changed"; exit 1; fi
+
+  bicep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: infra/main.json matches infra/main.bicep
+        run: |
+          az bicep install --version v0.49.2
+          az bicep build --file infra/main.bicep --outfile "$RUNNER_TEMP/main.json"
+          diff --strip-trailing-cr infra/main.json "$RUNNER_TEMP/main.json"
