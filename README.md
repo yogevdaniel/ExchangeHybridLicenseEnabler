@@ -113,11 +113,15 @@ Get-ChildItem -Recurse | Unblock-File
 ./Deploy-ExLicEnabler.ps1
 ```
 
-The script signs you in (MFA supported), shows the tenant and permissions, asks for the subscription, region, group, license, schedule and first web Admin, then deploys and runs a health check. It is safe to rerun after a failure or as an upgrade.
+The script signs you in (MFA supported), then asks only for what it cannot choose itself: the subscription (if you have several), the region, the license (if several fit) and approval of the permissions it lists. Advanced options (name prefix, group, service plans, App Service size, engine interval, first web Admin, alert email) have defaults; answer `y` to **Change advanced options?** to see them. Mode, schedule, batch sizes and safety limits are set in the web app. It is safe to rerun after a failure or as an upgrade; an upgrade reuses the saved choices.
 
-Unattended: copy `deploy.parameters.sample.json`, edit it and add `-ParameterFile params.json -Force`. Certificate app-only sign-in: `-TenantId -ApplicationId -CertificateThumbprint`.
+### Config file
 
-The license is applied to the whole managed group at once. If an existing group (chosen by ID or name) has members that would get a new mailbox plan, the script shows how many and asks you to type the number; unattended runs stop unless the parameter file has `"allowGroupWithMembers": true`.
+Fill in `ExLic.config.json` next to the script (every key is explained inside it), or pass another file with `-ConfigFile`. Setup asks only for values that are missing or invalid, and reports all problems together. With every value and `"acceptPermissions": true` there are no questions, only the sign-in.
+
+Unattended: add `-Force`. Nothing is asked; if anything is missing or invalid, every problem is printed and nothing is changed. `-Force` does not imply the approvals `acceptPermissions`, `allowGroupWithMembers`, `allowBroadGroupPermission` or `allowBroadExchangeRole`. Certificate app-only sign-in: `tenantId`, `applicationId` and `certificateThumbprint` (in the file or as parameters). The parameter files of earlier versions still work (`-ParameterFile`).
+
+The license is applied to the whole managed group at once. If an existing group (chosen by ID or name) has members that would get a new mailbox plan, the script shows how many and asks you to type the number; unattended runs stop unless the config file has `"allowGroupWithMembers": true`.
 
 ## Remove
 

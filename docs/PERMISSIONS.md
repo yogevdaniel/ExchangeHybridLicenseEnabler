@@ -1,6 +1,6 @@
 # Permissions
 
-The deployment script lists these and asks for confirmation before granting them.
+The deployment script lists these and asks for confirmation before granting them; `"acceptPermissions": true` in the config file counts as that confirmation. Broader fallbacks need their own approval.
 
 ## Engine identity (Automation managed identity)
 

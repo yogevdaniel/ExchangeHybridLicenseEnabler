@@ -1,5 +1,6 @@
 # Shared deployment and removal logic for Deploy-ExLicEnabler.ps1 and Remove-ExLicEnabler.ps1.
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'ExLic.Setup.psm1') -DisableNameChecking
 $script:Run = @{ Options = @{}; Params = @{}; Log = $null; Root = $null }
 
 $script:GraphAppId = '00000003-0000-0000-c000-000000000000'
@@ -51,24 +52,20 @@ function Confirm-ExLicStep {
 
 function Read-ExLicValue {
     <# Value from the parameter file, else prompt with default. Validates every input. #>
-    param([string]$Name, [string]$Prompt, $Default, [scriptblock]$Validate, [string]$ErrorText = 'Invalid value.', [switch]$Optional)
+    param([string]$Name, [string]$Prompt, $Default, [scriptblock]$Validate, [string]$ErrorText = 'Invalid value.')
     $fromFile = $script:Run.Params[$Name]
     if ($null -ne $fromFile -and "$fromFile" -ne '') {
         if ($Validate -and -not (& $Validate "$fromFile")) { throw "Parameter '$Name': $ErrorText" }
         return $fromFile
     }
     if (Test-ExLicUnattended) {
-        if ($null -eq $Default -or "$Default" -eq '') {
-            if ($Optional) { return '' }
-            throw "Parameter '$Name' is required for unattended runs."
-        }
+        if ($null -eq $Default -or "$Default" -eq '') { throw "Parameter '$Name' is required for unattended runs." }
         return $Default
     }
     while ($true) {
         $suffix = if ($null -ne $Default -and "$Default" -ne '') { " [$Default]" } else { '' }
         $value = Read-Host "$Prompt$suffix"
         if (-not $value) { $value = "$Default" }
-        if (-not $value -and $Optional) { return '' }
         if ($value -and (-not $Validate -or (& $Validate $value))) { return $value }
         Write-ExLicLog $ErrorText Warn
     }
@@ -250,7 +247,7 @@ function Assert-ExLicAzureRoles {
 
 #endregion
 
-#region Questions
+#region Questions: the console front end of ExLic.Setup.psm1
 
 function Get-ExLicExistingManifest {
     param([string]$SubscriptionId, [string]$ResourceGroup, [string]$Prefix)
@@ -300,119 +297,274 @@ function Get-ExLicExchangeAdminAssignment {
         Where-Object { $_.roleDefinitionId -eq $script:ExchangeRecipientAdminRole } | Select-Object -First 1
 }
 
-function ConvertTo-ExLicIanaTimeZone {
-    <# Windows reports Windows time zone IDs, but the web app only accepts IANA names. #>
-    param([string]$Id)
-    $iana = $null
-    if ([TimeZoneInfo]::TryConvertWindowsIdToIanaId($Id, [ref]$iana)) { return $iana }
-    $Id
+function Get-ExLicTenantContext {
+    param($SignedIn)
+    $tenantId = (Get-AzContext).Tenant.Id
+    $rank = { param($names) if ($names -match '^EXCHANGE_S_ENTERPRISE') { 0 } elseif ($names -match '^EXCHANGE_S_STANDARD') { 1 } elseif ($names -match 'DESKLESS') { 3 } else { 2 } }
+    $skus = foreach ($s in (Invoke-ExLicGraph -Path 'subscribedSkus').value) {
+        $userPlans = @($s.servicePlans | Where-Object { $_.appliesTo -eq 'User' } | ForEach-Object { $_.servicePlanName } | Sort-Object)
+        $mailbox = @($userPlans | Where-Object { $script:MailboxPlanNames -contains $_ })
+        if (-not $mailbox.Count) { continue }
+        [pscustomobject]@{ skuId = $s.skuId; skuPartNumber = $s.skuPartNumber; free = $s.prepaidUnits.enabled - $s.consumedUnits; total = $s.prepaidUnits.enabled
+            userPlans = $userPlans; mailboxPlans = $mailbox; rank = (& $rank $mailbox); sku = $s }
+    }
+    @{
+        signedInUpn   = $SignedIn.upn
+        subscriptions = @((Invoke-ExLicArm -Path '/subscriptions?api-version=2022-12-01').value | Where-Object { $_.tenantId -eq $tenantId -and $_.state -eq 'Enabled' })
+        # Full mailbox plans with free seats come first, so a list default is not a Kiosk plan.
+        skus          = @($skus | Sort-Object rank, @{ Expression = 'free'; Descending = $true })
+    }
 }
 
-function Read-ExLicAnswers {
-    param($SignedIn)
-    $a = [ordered]@{}
-    $subs = @((Invoke-ExLicArm -Path '/subscriptions?api-version=2022-12-01').value | Where-Object { $_.tenantId -eq (Get-AzContext).Tenant.Id -and $_.state -eq 'Enabled' })
-    $sub = Select-ExLicItem -Name 'subscriptionId' -Title 'Azure subscription' -Items $subs -Label { param($s) "$($s.displayName) ($($s.subscriptionId))" } -Key { param($s) @($s.subscriptionId, $s.displayName) }
-    $a.subscriptionId = $sub.subscriptionId
-    Set-AzContext -SubscriptionId $a.subscriptionId -WarningAction SilentlyContinue | Out-Null
+function Find-ExLicDeployment {
+    <# Resource groups holding resources tagged by a deployment with this prefix. #>
+    param([string]$SubscriptionId, [string]$Prefix)
+    $filter = [uri]::EscapeDataString("tagName eq 'exlic-deployment' and tagValue eq '$Prefix'")
+    @((Invoke-ExLicArm -Path "/subscriptions/$SubscriptionId/resources?`$filter=$filter&api-version=2021-04-01").value |
+            ForEach-Object { if ("$($_.id)" -match '/resourceGroups/([^/]+)/') { $Matches[1] } } | Sort-Object -Unique)
+}
 
-    $a.namePrefix = Read-ExLicValue -Name 'namePrefix' -Prompt 'Name prefix (3-15 lowercase letters, digits or hyphens)' -Default 'exlic' `
-        -Validate { param($v) $v -cmatch '^[a-z][a-z0-9-]{1,13}[a-z0-9]$' } -ErrorText 'Use 3-15 lowercase letters, digits and hyphens, starting with a letter.'
-    $a.resourceGroup = Read-ExLicValue -Name 'resourceGroup' -Prompt 'Resource group (new or existing)' -Default "rg-$($a.namePrefix)" `
-        -Validate { param($v) $v -match '^[-\w\.\(\)]{1,90}$' -and -not $v.EndsWith('.') } -ErrorText 'Invalid resource group name.'
-    $rg = Invoke-ExLicArm -Path "/subscriptions/$($a.subscriptionId)/resourcegroups/$($a.resourceGroup)?api-version=2021-04-01" -AllowNotFound
-    $a.resourceGroupExists = [bool]$rg
-    $existing = if ($rg) { Get-ExLicExistingManifest $a.subscriptionId $a.resourceGroup $a.namePrefix }
-    $previous = if ($existing) { $existing.answers } else { @{} }
-    if ($existing) { Write-ExLicLog "Existing deployment found; previous choices are offered as defaults (upgrade)." Success }
+function Find-ExLicOption {
+    <# The list item whose property matches the given value, if any. #>
+    param([object[]]$Items, [string]$Value, [string[]]$Properties)
+    if (-not $Value) { return }
+    $Items | Where-Object { $item = $_; @($Properties | Where-Object { $item.$_ -eq $Value }).Count } | Select-Object -First 1
+}
 
-    $locations = @((Invoke-ExLicArm -Path "/subscriptions/$($a.subscriptionId)/locations?api-version=2022-12-01").value | Where-Object { $_.metadata.regionType -eq 'Physical' } | Sort-Object displayName)
-    # On upgrade the resources can live in a different region from their resource group.
-    $defaultLocation = if ($previous.location) { $previous.location } elseif ($rg) { $rg.location } else { 'westeurope' }
-    $loc = Select-ExLicItem -Name 'location' -Title 'Azure region' -Items $locations -Label { param($l) "$($l.displayName) ($($l.name))" } -Key { param($l) @($l.name, $l.displayName) } -Default ($locations | Where-Object name -eq $defaultLocation | Select-Object -First 1)
-    $a.location = $loc.name
+function Get-ExLicPreviousAnswers {
+    <# The saved answers of an existing deployment with this prefix, found by its resource tags when needed. #>
+    param([System.Collections.IDictionary]$Provided, $Tenant)
+    $none = @{ answers = [ordered]@{}; found = $false }
+    $prefix = $Provided['namePrefix'] ?? 'exlic'
+    if ($prefix -cnotmatch (Get-ExLicSetupField 'namePrefix').pattern) { return $none }
+    $subscription = Find-ExLicOption $Tenant.subscriptions $Provided['subscriptionId'] 'subscriptionId', 'displayName'
+    if (-not $Provided['subscriptionId']) {
+        $holders = @($Tenant.subscriptions)
+        if ($holders.Count -gt 1) { $holders = @($holders | Where-Object { @(Find-ExLicDeployment $_.subscriptionId $prefix).Count }) }
+        if ($holders.Count -eq 1) { $subscription = $holders[0] }
+    }
+    if (-not $subscription) { return $none }
+    $id = $subscription.subscriptionId
+    $rg = $Provided['resourceGroup']
+    if (-not $rg) {
+        $found = @(Find-ExLicDeployment $id $prefix)
+        $rg = if ($found.Count -eq 1) { $found[0] } else { "rg-$prefix" }
+    }
+    $manifest = Get-ExLicExistingManifest $id $rg $prefix
+    if (-not $manifest) { $none.answers.subscriptionId = $id; return $none }
+    $saved = ConvertTo-ExLicSavedAnswers $manifest.answers
+    $saved['subscriptionId'] = $id; $saved['resourceGroup'] = $rg; $saved['namePrefix'] = $prefix
+    if ($manifest.groupId) { $saved['managedGroupId'] = $manifest.groupId; $saved.Remove('managedGroupName') }
+    @{ answers = $saved; found = $true; skuId = $manifest.answers.skuId }
+}
 
-    $groupChoice = $script:Run.Params['managedGroupId']
-    $newName = $script:Run.Params['managedGroupName']
-    if (-not $groupChoice -and -not $newName) {
-        if ($existing) { $groupChoice = $existing.groupId }
-        elseif (Test-ExLicUnattended) { $newName = "ExLic-$($a.namePrefix)-Exchange" }
-        else {
-            $mode = Select-ExLicItem -Name '_' -Title 'Managed group (receives the Exchange license)' -Items @('Create a new cloud security group', 'Use an existing cloud security group') -Label { param($x) $x } -Key { param($x) $x }
-            if ($mode -like 'Create*') { $newName = Read-ExLicValue -Name 'managedGroupName' -Prompt 'New group name' -Default "ExLic-$($a.namePrefix)-Exchange" -Validate { param($v) $v.Length -le 120 } }
-            else {
-                $groups = @((Invoke-ExLicGraph -Path "groups?`$filter=securityEnabled eq true and mailEnabled eq false&`$select=id,displayName,onPremisesSyncEnabled,membershipRule,isAssignableToRole&`$top=999").value |
-                        Where-Object { -not $_.onPremisesSyncEnabled -and -not $_.membershipRule -and -not $_.isAssignableToRole } | Sort-Object displayName)
-                $g = Select-ExLicItem -Name 'managedGroupId' -Title 'Existing groups (cloud-only, assigned membership)' -Items $groups -Label { param($x) "$($x.displayName) ($($x.id))" } -Key { param($x) @($x.id, $x.displayName) }
-                $groupChoice = $g.id
+function Get-ExLicPrefixConflict {
+    <# Admin units, role groups and app names are tenant wide, so a prefix belongs to one deployment. #>
+    param([string]$SubscriptionId, [string]$Prefix, [string]$ResourceGroup)
+    $apps = @((Invoke-ExLicGraph -Path "applications?`$filter=displayName eq 'ExLic-$Prefix-web'&`$select=id,tags").value | Where-Object { $_ })
+    if (-not $apps.Count) { return }
+    if (-not ($apps | Where-Object { $_.tags -contains (Get-ExLicAppTag $Prefix $SubscriptionId) })) {
+        return "Another deployment in this tenant already uses the name prefix '$Prefix'."
+    }
+    $elsewhere = @(Find-ExLicDeployment $SubscriptionId $Prefix | Where-Object { $_ -ne $ResourceGroup })
+    if ($elsewhere.Count) { "'$Prefix' is already deployed in resource group $($elsewhere -join ', ')." }
+}
+
+function Get-ExLicAnswerContext {
+    <# The tenant facts that depend on the answers. Invalid values are left to the validator. #>
+    param([System.Collections.IDictionary]$Answers, $Tenant, $Previous)
+    $valid = { param($name) $Answers[$name] -and -not (Test-ExLicSetupValue (Get-ExLicSetupField $name) $Answers[$name]) }
+    $c = @{ assignedSkuId = $Previous.skuId }
+    $subscription = Find-ExLicOption $Tenant.subscriptions $Answers['subscriptionId'] 'subscriptionId', 'displayName'
+    if ($subscription) {
+        $id = $subscription.subscriptionId
+        $c.locations = @((Invoke-ExLicArm -Path "/subscriptions/$id/locations?api-version=2022-12-01").value | Where-Object { $_.metadata.regionType -eq 'Physical' } | Sort-Object displayName)
+        if (& $valid 'resourceGroup') {
+            $rg = Invoke-ExLicArm -Path "/subscriptions/$id/resourcegroups/$($Answers['resourceGroup'])?api-version=2021-04-01" -AllowNotFound
+            $c.resourceGroupExists = [bool]$rg; $c.resourceGroupLocation = $rg.location; $c.resourceGroupState = $rg.properties.provisioningState
+        }
+        if (& $valid 'namePrefix') { $c.prefixConflict = Get-ExLicPrefixConflict $id $Answers['namePrefix'] $Answers['resourceGroup'] }
+    }
+    try {
+        $c.group = if (& $valid 'managedGroupId') { Find-ExLicGroup -Id $Answers['managedGroupId'] }
+        elseif (& $valid 'managedGroupName') { Find-ExLicGroup -Name $Answers['managedGroupName'] }
+    } catch { $c.groupError = $_.Exception.Message }
+    $sku = Find-ExLicOption $Tenant.skus $Answers['skuPartNumber'] 'skuPartNumber', 'skuId'
+    if ($c.group -and $sku) { $c.exposure = Get-ExLicGroupExposure -Group $c.group -Sku $sku.sku }
+    if (& $valid 'webAdminUpn') { $c.adminFound = [bool](Invoke-ExLicGraph -Path "users/$([uri]::EscapeDataString($Answers['webAdminUpn']))?`$select=id" -AllowNotFound) }
+    $c
+}
+
+function Write-ExLicSetupProblems {
+    param([object[]]$Problems)
+    Write-ExLicLog "$($Problems.Count) value(s) need attention:" Warn
+    foreach ($p in $Problems) { Write-ExLicLog "  $($p.name): $($p.message)" Warn }
+}
+
+function Read-ExLicSetupValues {
+    <# Asks again only for the values with problems. An empty answer takes the default. #>
+    param([object[]]$Problems, [System.Collections.IDictionary]$Provided, $Context)
+    $names = @($Problems.name | Select-Object -Unique)
+    # The lists of other values depend on the subscription, so it is settled first.
+    if ($names -contains 'subscriptionId') { $names = @('subscriptionId') }
+    foreach ($name in $names) {
+        $field = Get-ExLicSetupField $name
+        $prefix = $Provided['namePrefix'] ?? 'exlic'
+        if ($name -eq 'subscriptionId' -and $Context.subscriptions) {
+            $Provided[$name] = (Select-ExLicItem -Name '_' -Title $field.label -Items $Context.subscriptions -Label { param($s) "$($s.displayName) ($($s.subscriptionId))" } -Key { param($s) $s.subscriptionId }).subscriptionId
+        } elseif ($name -eq 'location' -and $Context.locations) {
+            $default = Find-ExLicOption $Context.locations ($Context.resourceGroupLocation ?? 'westeurope') 'name'
+            $Provided[$name] = (Select-ExLicItem -Name '_' -Title $field.label -Items $Context.locations -Default $default -Label { param($l) "$($l.displayName) ($($l.name))" } -Key { param($l) $l.name }).name
+        } elseif ($name -eq 'skuPartNumber' -and $Context.skus) {
+            $Provided[$name] = (Select-ExLicItem -Name '_' -Title 'License (with a mailbox plan)' -Items $Context.skus -Key { param($s) $s.skuPartNumber } `
+                    -Label { param($s) "$($s.skuPartNumber): $($s.free) of $($s.total) seats free; $($s.mailboxPlans -join ', ')" }).skuPartNumber
+        } elseif ($name -in 'managedGroupName', 'managedGroupId') {
+            $conflict = $Problems | Where-Object { $_.name -eq $name -and $_.code -eq 'Conflict' }
+            $value = Read-Host $(if ($conflict) { 'New group name, or Enter to keep the group ID' } else { "New group name, or the object ID of an existing group [ExLic-$prefix-Exchange]" })
+            if ($conflict -and -not $value) { $Provided.Remove('managedGroupName'); continue }
+            $Provided.Remove('managedGroupName'); $Provided.Remove('managedGroupId')
+            if ($value -match (Get-ExLicSetupField 'managedGroupId').pattern) { $Provided['managedGroupId'] = $value }
+            else { $Provided['managedGroupName'] = if ($value) { $value } else { "ExLic-$prefix-Exchange" } }
+        } else {
+            $default = switch ($name) {
+                'resourceGroup' { "rg-$prefix" }
+                'webAdminUpn' { $Context.signedInUpn }
+                'servicePlans' { (Find-ExLicOption $Context.skus $Provided['skuPartNumber'] 'skuPartNumber', 'skuId').mailboxPlans -join ',' }
+                default { $field.default }
             }
+            $shown = if ("$default") { " [$default]" } else { '' }
+            $value = Read-Host "$($field.label) ($($field.help))$shown"
+            if (-not $value) { $value = $default }
+            if (Test-ExLicEmpty $value) { $Provided.Remove($name) } else { $Provided[$name] = $value }
         }
     }
-    if ($groupChoice) {
-        $group = Find-ExLicGroup -Id $groupChoice
-        $a.managedGroupId = $group.id; $a.managedGroupName = $group.displayName
-    } else {
-        $a.managedGroupName = $newName
-        $group = Find-ExLicGroup -Name $newName
-    }
+}
 
-    $rank = { param($s)
-        $names = @($s.servicePlans.servicePlanName)
-        if ($names -match '^EXCHANGE_S_ENTERPRISE') { 0 } elseif ($names -match '^EXCHANGE_S_STANDARD') { 1 } elseif ($names -match 'DESKLESS') { 3 } else { 2 }
+function Read-ExLicAdvancedValues {
+    param([System.Collections.IDictionary]$Answers, [System.Collections.IDictionary]$Provided)
+    foreach ($field in Get-ExLicSetupSchema | Where-Object { $_.level -eq 'Advanced' -and $_.name -ne 'managedGroupId' }) {
+        $current = @($Answers[$field.name]) -join ','
+        $value = Read-Host "$($field.label) ($($field.help)) [$current]"
+        if (-not $value) { continue }
+        if ($field.name -eq 'managedGroupName') {
+            $Provided.Remove('managedGroupName'); $Provided.Remove('managedGroupId')
+            if ($value -match (Get-ExLicSetupField 'managedGroupId').pattern) { $Provided['managedGroupId'] = $value; continue }
+        }
+        $Provided[$field.name] = $value
     }
-    # Full mailbox plans with free seats come first, so the default choice is not a Kiosk plan.
-    $skus = @((Invoke-ExLicGraph -Path 'subscribedSkus').value |
-            Where-Object { $_.servicePlans | Where-Object { $script:MailboxPlanNames -contains $_.servicePlanName } } |
-            Sort-Object @{ Expression = { & $rank $_ } }, @{ Expression = { $_.prepaidUnits.enabled - $_.consumedUnits }; Descending = $true })
-    $skuDefault = $skus | Where-Object skuId -eq $previous.skuId | Select-Object -First 1
-    $sku = Select-ExLicItem -Name 'skuPartNumber' -Title 'License SKU (only SKUs with a mailbox plan)' -Items $skus -Default $skuDefault `
-        -Label { param($s) "$($s.skuPartNumber): $($s.prepaidUnits.enabled - $s.consumedUnits) of $($s.prepaidUnits.enabled) seats free; $((@($s.servicePlans | Where-Object { $script:MailboxPlanNames -contains $_.servicePlanName }).servicePlanName) -join ', ')" } `
-        -Key { param($s) @($s.skuId, $s.skuPartNumber) }
-    $a.skuId = $sku.skuId; $a.skuPartNumber = $sku.skuPartNumber
-    $userPlans = @($sku.servicePlans | Where-Object { $_.appliesTo -eq 'User' } | Sort-Object servicePlanName)
-    $mailbox = @($userPlans | Where-Object { $script:MailboxPlanNames -contains $_.servicePlanName }).servicePlanName
-    $defaultPlans = if ($previous.servicePlans) { $previous.servicePlans -join ',' } else { $mailbox -join ',' }
-    if (-not $script:Run.Params['servicePlans'] -and -not (Test-ExLicUnattended)) {
-        Write-Host "`nService plans in $($sku.skuPartNumber):"
-        $userPlans.servicePlanName | ForEach-Object { Write-Host "    $_" }
+}
+
+function Import-ExLicSetupValues {
+    <# Command line over config file. Format problems are corrected before signing in. #>
+    param([hashtable]$Options)
+    $path = $Options.ConfigFile
+    if (-not $path) {
+        $default = Join-Path $Options.Root 'ExLic.config.json'
+        if (Test-Path -LiteralPath $default) { $path = $default }
     }
-    $planText = Read-ExLicValue -Name 'servicePlans' -Prompt "Service plans to enable for group members (comma separated, or 'all')" -Default $defaultPlans `
-        -Validate { param($v) $v -eq 'all' -or (@($v -split '\s*,\s*' | Where-Object { $userPlans.servicePlanName -notcontains $_ }).Count -eq 0 -and ($v -split '\s*,\s*' | Where-Object { $mailbox -contains $_ })) } `
-        -ErrorText 'Choose plan names from the list, including at least one mailbox plan.'
-    $a.servicePlans = if ($planText -eq 'all') { @($userPlans.servicePlanName) } else { @("$planText" -split '\s*,\s*') }
-    $a.groupMembersToLicense = if ($group) { Get-ExLicGroupExposure -Group $group -Sku $sku } else { 0 }
+    $config = [ordered]@{}
+    while ($path) {
+        try {
+            $loaded = Read-ExLicConfigFile $path
+            foreach ($w in $loaded.warnings) { Write-ExLicLog "$($path): $w" Warn }
+            $config = $loaded.values
+            Write-ExLicLog "Configuration file: $path"
+            break
+        } catch {
+            if (Test-ExLicUnattended) { throw }
+            Write-ExLicLog $_.Exception.Message Error
+            $choice = Read-Host 'Fix the file and press Enter to retry, C to continue without it, or Q to cancel'
+            if ($choice -match '^q') { throw 'Cancelled.' }
+            if ($choice -match '^c') { break }
+        }
+    }
+    $commandLine = @{}
+    foreach ($name in 'tenantId', 'applicationId', 'certificateThumbprint') { if ($Options[$name]) { $commandLine[$name] = $Options[$name] } }
+    if ($Options.Console) { $commandLine.console = $true }
+    $provided = Merge-ExLicSetupAnswers @($commandLine, $config)
+    while ($true) {
+        $problems = @(Test-ExLicSetupAnswers $provided)
+        if (-not $problems.Count) { break }
+        if (Test-ExLicUnattended) {
+            # Sign-in values must be right to continue; the rest is reported with the tenant checks.
+            if (-not ($problems.name | Where-Object { $_ -in 'tenantId', 'applicationId', 'certificateThumbprint' })) { break }
+            Write-ExLicSetupProblems $problems
+            throw "Setup cannot continue: $($problems.Count) problem(s) listed above."
+        }
+        Write-ExLicSetupProblems $problems
+        Read-ExLicSetupValues -Problems $problems -Provided $provided -Context @{}
+    }
+    $provided
+}
+
+function Resolve-ExLicAnswers {
+    param([System.Collections.IDictionary]$Answers, $Context)
+    $sku = Find-ExLicOption $Context.skus $Answers['skuPartNumber'] 'skuPartNumber', 'skuId'
+    $plans = if ("$($Answers['servicePlans'])" -eq 'all') { $sku.userPlans } else { @(ConvertTo-ExLicList $Answers['servicePlans']) }
+    $a = [ordered]@{
+        subscriptionId         = (Find-ExLicOption $Context.subscriptions $Answers['subscriptionId'] 'subscriptionId', 'displayName').subscriptionId
+        namePrefix             = $Answers['namePrefix']
+        resourceGroup          = $Answers['resourceGroup']
+        resourceGroupExists    = [bool]$Context.resourceGroupExists
+        location               = (Find-ExLicOption $Context.locations $Answers['location'] 'name', 'displayName').name
+        managedGroupName       = $Answers['managedGroupName']
+        skuId                  = $sku.skuId
+        skuPartNumber          = $sku.skuPartNumber
+        servicePlans           = @($plans)
+        appServiceSku          = $Answers['appServiceSku']
+        monitorIntervalMinutes = [int]$Answers['monitorIntervalMinutes']
+        webAdminUpn            = $Answers['webAdminUpn']
+        alertEmail             = if ($Answers['alertEmail'] -eq 'none') { '' } else { [string]$Answers['alertEmail'] }
+        groupMembersToLicense  = [int]$Context.exposure
+    }
+    if ($Answers['managedGroupId']) { $a.managedGroupId = $Context.group.id; $a.managedGroupName = $Context.group.displayName }
     if (($a.servicePlans -match 'DESKLESS') -and -not ($a.servicePlans -match '^EXCHANGE_S_(ENTERPRISE|STANDARD)')) {
         Write-ExLicLog 'This is Exchange Online Kiosk (2 GB mailbox). Choose another license if that is not intended.' Warn
     }
-
-    $int = { param($v, $min, $max) $n = 0; [int]::TryParse($v, [ref]$n) -and $n -ge $min -and $n -le $max }
-    $pick = { param($name, $fallback) if ($null -ne $previous.$name) { $previous.$name } else { $fallback } }
-    $days = "$(Read-ExLicValue -Name 'scheduleDays' -Prompt 'Days to add users (0=Sunday .. 6=Saturday)' -Default (& $pick 'scheduleDays' '0,1,2,3,4') -Validate { param($v) $v -match '^[0-6](\s*,\s*[0-6])*$' })"
-    $a.scheduleDays = @($days -split '\s*,\s*' | Sort-Object -Unique) -join ','
-    $a.scheduleTime = Read-ExLicValue -Name 'scheduleTime' -Prompt 'Time of day to add users (HH:mm)' -Default (& $pick 'scheduleTime' '09:00') -Validate { param($v) $v -match '^([01]\d|2[0-3]):[0-5]\d$' }
-    $zone = Read-ExLicValue -Name 'timeZone' -Prompt 'Time zone (for example Asia/Jerusalem)' -Default (ConvertTo-ExLicIanaTimeZone (& $pick 'timeZone' (Get-TimeZone).Id)) -Validate { param($v) try { $null = [TimeZoneInfo]::FindSystemTimeZoneById($v); $true } catch { $false } }
-    $a.timeZone = ConvertTo-ExLicIanaTimeZone $zone
-    $a.batchSize = [int](Read-ExLicValue -Name 'batchSize' -Prompt 'Users per batch' -Default (& $pick 'batchSize' 10) -Validate { param($v) & $int $v 1 1000 })
-    $a.maxPerDay = [int](Read-ExLicValue -Name 'maxPerDay' -Prompt 'Maximum additions per day' -Default (& $pick 'maxPerDay' 50) -Validate { param($v) & $int $v 1 10000 })
-    $a.monitorIntervalMinutes = [int](Read-ExLicValue -Name 'monitorIntervalMinutes' -Prompt 'Engine run interval in minutes (15, 30 or 60)' -Default (& $pick 'monitorIntervalMinutes' 30) -Validate { param($v) $v -in '15', '30', '60' })
-    $a.mode = Read-ExLicValue -Name 'mode' -Prompt 'Remediation mode (Auto, ApprovalRequired, ReportOnly)' -Default (& $pick 'mode' 'ApprovalRequired') -Validate { param($v) $v -cin 'Auto', 'ApprovalRequired', 'ReportOnly' }
-    $email = Read-ExLicValue -Name 'alertEmail' -Prompt "Email address for alerts (Enter to skip, 'none' to turn off)" -Default (& $pick 'alertEmail' '') -Optional `
-        -Validate { param($v) $v -eq 'none' -or $v -match '^[^@\s]+@[^@\s]+$' } -ErrorText "Enter an email address or 'none'."
-    $a.alertEmail = if ($email -eq 'none') { '' } else { $email }
-    $a.observationHours = [int](Read-ExLicValue -Name 'observationHours' -Prompt 'Observation window for new users (hours)' -Default (& $pick 'observationHours' 72) -Validate { param($v) & $int $v 1 720 })
-    $a.circuitBreakerThreshold = [int](Read-ExLicValue -Name 'circuitBreakerThreshold' -Prompt 'Circuit breaker: pause when more than N new cloud mailboxes appear within 24 hours' -Default (& $pick 'circuitBreakerThreshold' 3) -Validate { param($v) & $int $v 0 1000 })
-    $a.appServiceSku = Read-ExLicValue -Name 'appServiceSku' -Prompt 'App Service plan SKU (B1, B2, S1, P0v3)' -Default (& $pick 'appServiceSku' 'B1') -Validate { param($v) $v -cin 'B1', 'B2', 'S1', 'P0v3' }
-    $adminDefault = if ($previous.webAdminUpn) { $previous.webAdminUpn } else { $SignedIn.upn }
-    $a.webAdminUpn = Read-ExLicValue -Name 'webAdminUpn' -Prompt 'First web app Admin (user principal name)' -Default $adminDefault -Validate { param($v) $v -match '^[^@\s]+@[^@\s]+$' } -ErrorText 'Enter a user principal name.'
     $a
 }
 
+function Get-ExLicDeploymentAnswers {
+    <# Repeats until every value is valid, asking only for what is missing or wrong. #>
+    param($SignedIn, [System.Collections.IDictionary]$Provided)
+    $tenant = Get-ExLicTenantContext -SignedIn $SignedIn
+    if (-not @($tenant.subscriptions).Count) { throw 'The account has no enabled Azure subscription in this tenant.' }
+    if (-not @($tenant.skus).Count) { throw 'The tenant has no license with an Exchange mailbox plan.' }
+    $askAdvanced = -not (Test-ExLicUnattended)
+    while ($true) {
+        $previous = Get-ExLicPreviousAnswers -Provided $Provided -Tenant $tenant
+        $answers = Merge-ExLicSetupAnswers @($Provided, $previous.answers)
+        $auto = @(Set-ExLicSetupDefaults -Answers $answers -Context $tenant)
+        $context = $tenant + (Get-ExLicAnswerContext -Answers $answers -Tenant $tenant -Previous $previous)
+        $context.unattended = Test-ExLicUnattended
+        $context.preview = Test-ExLicWhatIf
+        $problems = @(Test-ExLicSetupAnswers $answers -Context $context)
+        if ($problems.Count) {
+            Write-ExLicSetupProblems $problems
+            if (Test-ExLicUnattended) { throw "Setup cannot continue: $($problems.Count) problem(s) listed above." }
+            Read-ExLicSetupValues -Problems $problems -Provided $Provided -Context $context
+            continue
+        }
+        if ($askAdvanced -and -not $previous.found -and $answers['acceptPermissions'] -ne $true) {
+            $askAdvanced = $false
+            if ((Read-Host 'Change advanced options? [y/N]') -match '^(y|yes)$') { Read-ExLicAdvancedValues -Answers $answers -Provided $Provided; continue }
+        }
+        if ($previous.found) { Write-ExLicLog 'Existing deployment found; its choices are reused (upgrade).' Success }
+        return @{ answers = Resolve-ExLicAnswers $answers $context; context = $context; auto = $auto }
+    }
+}
+
 function Show-ExLicSummary {
-    param($Answers, $SignedIn)
+    param($Answers, $SignedIn, [string[]]$Auto, $FirstSetup)
     Write-ExLicLog 'Deployment summary' Step
     $org = (Invoke-ExLicGraph -Path 'organization?$select=displayName').value[0]
     Write-ExLicLog "Tenant: $($org.displayName) ($((Get-AzContext).Tenant.Id)), signed in as $($SignedIn.name)"
-    foreach ($k in $Answers.Keys) { Write-ExLicLog ("  {0,-24} {1}" -f $k, ($Answers[$k] -join ', ')) }
+    foreach ($k in $Answers.Keys) {
+        $note = if ($Auto -contains $k) { '  (the only choice)' } else { '' }
+        Write-ExLicLog ("  {0,-24} {1}{2}" -f $k, ($Answers[$k] -join ', '), $note)
+    }
+    Write-ExLicLog 'Operational settings (mode, schedule, batch sizes, safety limits) are managed in the web app.'
+    foreach ($k in $FirstSetup.Keys) { Write-ExLicLog ("  prefilled {0,-14} {1}" -f $k, $(if ($k -eq 'addSchedule') { $FirstSetup[$k] | ConvertTo-Json -Compress } else { $FirstSetup[$k] })) }
     Write-ExLicLog @"
 
 Resources created: resource group (if new), storage account (no shared keys), Log Analytics, Application Insights,
@@ -502,7 +654,7 @@ function Confirm-ExLicGroupMembers {
     $count = [int]$Answers.groupMembersToLicense
     if (-not $count -or "$($script:Run.Params['allowGroupWithMembers'])" -eq 'True') { return }
     $what = "Group '$($Answers.managedGroupName)' has $count member(s). Assigning the license gives all of them a mailbox plan at once, without preflight."
-    if (Test-ExLicUnattended) { throw "$what Use an empty group, or set allowGroupWithMembers to true in the parameter file." }
+    if (Test-ExLicUnattended) { throw "$what Use an empty group, or set allowGroupWithMembers to true in the config file." }
     Write-ExLicLog $what Warn
     if ((Read-Host "Type $count to license all $count member(s), or press Enter to cancel") -ne "$count") { throw 'Cancelled: the managed group has members.' }
 }
@@ -595,7 +747,7 @@ function Confirm-ExLicBroadPermission {
     <# A fallback grants more than documented, so it needs its own approval even in unattended runs. #>
     param([string]$Name, [string]$What)
     if ("$($script:Run.Params[$Name])" -eq 'True') { Write-ExLicLog "$What Approved by $Name." Warn; return }
-    if (Test-ExLicUnattended) { throw "$What To approve it, set $Name to true in the parameter file." }
+    if (Test-ExLicUnattended) { throw "$What To approve it, set $Name to true in the config file." }
     Write-ExLicLog $What Warn
     if ((Read-Host 'Grant it anyway? [y/N]') -notmatch '^(y|yes)$') { throw "Cancelled: $Name was not approved." }
 }
@@ -922,6 +1074,13 @@ function Invoke-ExLicDeployment {
     param([hashtable]$Options)
     Initialize-ExLicRun -Options $Options -Kind 'deploy'
     try {
+        Write-ExLicLog 'Configuration' Step
+        $provided = Import-ExLicSetupValues $Options
+        $script:Run.Params = $provided
+        foreach ($pair in @(('TenantId', 'tenantId'), ('ApplicationId', 'applicationId'), ('CertificateThumbprint', 'certificateThumbprint'))) {
+            if ($provided[$pair[1]]) { $script:Run.Options[$pair[0]] = $provided[$pair[1]] }
+        }
+
         Write-ExLicLog 'Checking prerequisites' Step
         Install-ExLicModules
         Connect-ExLicCloud
@@ -930,11 +1089,13 @@ function Invoke-ExLicDeployment {
         Write-ExLicLog "Tenant: $($org.displayName) ($((Get-AzContext).Tenant.Id)). Account: $($signedIn.name)." Success
         Assert-ExLicDirectoryRoles $signedIn
 
-        Write-ExLicLog 'Configuration' Step
-        $answers = Read-ExLicAnswers -SignedIn $signedIn
+        $setup = Get-ExLicDeploymentAnswers -SignedIn $signedIn -Provided $provided
+        $answers = $setup.answers
+        $firstSetup = ConvertTo-ExLicFirstSetupSettings $provided
+        Set-AzContext -SubscriptionId $answers.subscriptionId -WarningAction SilentlyContinue | Out-Null
         $subScope = "/subscriptions/$($answers.subscriptionId)"
         Assert-ExLicAzureRoles -Scope $(if ($answers.resourceGroupExists) { "$subScope/resourceGroups/$($answers.resourceGroup)" } else { $subScope })
-        Show-ExLicSummary -Answers $answers -SignedIn $signedIn
+        Show-ExLicSummary -Answers $answers -SignedIn $signedIn -Auto $setup.auto -FirstSetup $firstSetup
         $rgPath = "$subScope/resourcegroups/$($answers.resourceGroup)"
 
         if (Test-ExLicWhatIf) {
@@ -949,7 +1110,7 @@ function Invoke-ExLicDeployment {
             return
         }
         Confirm-ExLicGroupMembers $answers
-        if (-not (Confirm-ExLicStep 'Deploy with these settings?')) { Write-ExLicLog 'Cancelled.' Warn; return }
+        if ($provided['acceptPermissions'] -ne $true -and -not (Confirm-ExLicStep 'Approve these permissions and deploy?')) { Write-ExLicLog 'Cancelled.' Warn; return }
 
         $manifest = Get-ExLicExistingManifest $answers.subscriptionId $answers.resourceGroup $answers.namePrefix
         if (-not $manifest) { $manifest = @{ version = 1; createdUtc = [datetime]::UtcNow.ToString('o'); createdResourceGroup = $false; createdGroup = $false; createdApplication = $false; createdAdministrativeUnit = $false; directoryRoleAssignmentIds = @(); addedGroupLicense = $false } }
@@ -972,7 +1133,9 @@ function Invoke-ExLicDeployment {
         for ($problem = Get-ExLicRegionProblem $answers; $problem; $problem = Get-ExLicRegionProblem $answers) {
             Write-ExLicLog "Region $($answers.location) cannot host this deployment: $problem" Warn
             if (Test-ExLicUnattended) { throw 'Choose another region (location), or request a quota increase.' }
-            $answers.location = Read-ExLicValue -Name 'retryLocation' -Prompt 'Another region, for example swedencentral or westus2 (Ctrl+C to stop)' -Validate { param($v) $v -cmatch '^[a-z0-9]+$' } -ErrorText 'Use the region name, such as swedencentral.'
+            $provided.Remove('location')
+            Read-ExLicSetupValues -Problems @([pscustomobject]@{ name = 'location'; code = 'Capacity' }) -Provided $provided -Context $setup.context
+            $answers.location = (Find-ExLicOption $setup.context.locations $provided['location'] 'name', 'displayName').name ?? $provided['location']
         }
         Write-ExLicLog "Region $($answers.location) has capacity." Success
 
@@ -1036,12 +1199,9 @@ function Invoke-ExLicDeployment {
         Invoke-ExLicWithSetupRunbook -AutomationId $automationId -Action {
             $settings = @{
                 groupId = $groupId; groupName = $answers.managedGroupName; skuId = $answers.skuId; skuPartNumber = $answers.skuPartNumber
-                webServicePrincipalId = $manifest.appServicePrincipalId
-                mode = $answers.mode; batchSize = $answers.batchSize; maxPerDay = $answers.maxPerDay
-                monitorIntervalMinutes = $answers.monitorIntervalMinutes; observationHours = $answers.observationHours
-                circuitBreakerThreshold = $answers.circuitBreakerThreshold
-                addSchedule = @{ enabled = $true; days = @("$($answers.scheduleDays)" -split '\s*,\s*' | ForEach-Object { [int]$_ }); time = $answers.scheduleTime; timeZone = $answers.timeZone }
+                webServicePrincipalId = $manifest.appServicePrincipalId; monitorIntervalMinutes = $answers.monitorIntervalMinutes
             }
+            foreach ($k in $firstSetup.Keys) { $settings[$k] = $firstSetup[$k] }
             $settingsB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($settings | ConvertTo-Json -Depth 5 -Compress)))
             Invoke-ExLicRetry -What 'storage permissions' -Attempts 5 -Seconds 30 {
                 Invoke-ExLicRunbookJob -AutomationId $automationId -Parameters @{ Action = 'Initialize'; SettingsBase64 = $settingsB64; ResetSettings = "$([bool]$Options.ResetSettings)" }
@@ -1056,6 +1216,11 @@ function Invoke-ExLicDeployment {
             Test-ExLicDeploymentHealth -AutomationId $automationId -WebUrl $outputs.webUrl
         }
         Write-ExLicLog "`nDeployment complete. Web app: $($outputs.webUrl)" Success
+        if (-not (Test-ExLicUnattended) -and (Read-Host 'Save these answers to a config file for next time? [y/N]') -match '^(y|yes)$') {
+            $path = Join-Path (Get-Location) "ExLic.config.$($answers.namePrefix).json"
+            ConvertTo-ExLicConfigText (Merge-ExLicSetupAnswers @($answers, $provided)) | Set-Content -LiteralPath $path
+            Write-ExLicLog "Saved $path (approvals are not saved). Use it with -ConfigFile." Success
+        }
     } catch {
         Write-ExLicLog $_.Exception.Message Error
         if ($_.Exception.Message -match 'quota') { Write-ExLicLog 'Run the script again and choose another region, or request a quota increase.' Warn }

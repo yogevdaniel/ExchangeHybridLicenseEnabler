@@ -1,0 +1,51 @@
+{
+  // Fill in what you know and run Deploy-ExLicEnabler.ps1. Setup asks only for what is missing or invalid.
+  // Do not put passwords or secrets in this file.
+
+  "console": false,             // true = text setup instead of the window
+  "acceptPermissions": false,   // true = you read docs/PERMISSIONS.md and approve granting those permissions
+
+  // Sign-in (empty = interactive). For certificate sign-in fill in all three.
+  "tenantId": "",
+  "applicationId": "",
+  "certificateThumbprint": "",
+
+  // Main values
+  "subscriptionId": "",         // ID or name; empty = the only subscription, or ask
+  "location": "",               // Azure region, for example westeurope
+  "skuPartNumber": "",          // license with a mailbox plan, for example SPE_E5
+
+  // Advanced: empty = default
+  "namePrefix": "",             // exlic (3-15 lowercase letters, digits, hyphens)
+  "resourceGroup": "",          // rg-<prefix>
+  "managedGroupName": "",       // ExLic-<prefix>-Exchange; use the name OR the ID, not both
+  "managedGroupId": "",         // existing cloud-only, assigned security group
+  "servicePlans": [],           // the mailbox plans of the license, or ["all"]
+  "appServiceSku": "",          // B1 (B1, B2, S1, P0v3)
+  "monitorIntervalMinutes": null, // 30 (15, 30, 60)
+  "webAdminUpn": "",            // the signed-in user
+  "alertEmail": "",             // no alerts
+
+  // Risk approvals: leave false unless setup told you why it is needed
+  "allowGroupWithMembers": false,
+  "allowBroadGroupPermission": false,
+  "allowBroadExchangeRole": false,
+
+  // Optional: prefills the settings in the web app on a new installation.
+  "firstSetup": {
+    "mode": "",                   // ApprovalRequired (Auto, ApprovalRequired, ReportOnly)
+    "scheduleEnabled": null,      // true
+    "scheduleDays": [],           // [0, 1, 2, 3, 4] (0 = Sunday)
+    "scheduleTime": "",           // 09:00
+    "timeZone": "",               // for example Asia/Jerusalem
+    "batchSize": null,            // 10
+    "maxPerDay": null,            // 50
+    "observationHours": null,     // 72
+    "protectedIntervalHours": null, // 6
+    "circuitBreakerThreshold": null, // 3
+    "remediationTimeoutHours": null, // 48
+    "treatOrgRetentionAsHold": null, // true
+    "theme": "",                  // system, light, dark
+    "language": ""                // en, he
+  }
+}

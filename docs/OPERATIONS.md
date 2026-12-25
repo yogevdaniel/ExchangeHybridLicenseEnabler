@@ -35,7 +35,7 @@ With an `alertEmail` in setup, Azure Monitor emails when an engine job fails, no
 
 ## Upgrade
 
-Extract the new release and rerun `Deploy-ExLicEnabler.ps1` with the same prefix and resource group. Previous answers are offered as defaults; settings changed in the web app are kept unless you add `-ResetSettings`.
+Extract the new release and rerun `Deploy-ExLicEnabler.ps1`. The existing deployment is found by its resource tags and its choices are reused; only permission approval (or a value that is no longer valid) is asked. Settings changed in the web app are kept unless you add `-ResetSettings`.
 
 ## Logs and data
 

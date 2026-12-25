@@ -27,4 +27,5 @@
 - **A second runbook for deployment actions, removed after deployment.** The web identity's `Automation Job Operator` role covers the whole account, so it could start any published runbook; only the engine is left published.
 - **Ownership markers** (resource group tag, group description, app tag, administrative unit description) let rerun and removal work after a partially failed deployment.
 - **Regions** may have Automation or App Service quota limits; pick another region if deployment reports a quota error.
-- **Azure resources use the prefix**; one deployment per prefix and subscription.
+- **Azure resources use the prefix**; one deployment per prefix and tenant, because the app name, administrative unit and Exchange role group are tenant wide.
+- **Setup asks only what creates resources or needs a privileged sign-in.** Operational settings are set in the web app; the license, group and engine interval stay in setup because changing them needs permissions the web app must not have.

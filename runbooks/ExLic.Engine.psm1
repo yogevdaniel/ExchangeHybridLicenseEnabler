@@ -1687,11 +1687,17 @@ function Initialize-ExLicSettings {
     $settings = Get-ExLicSettings
     $owned = @('groupId', 'groupName', 'skuId', 'skuPartNumber', 'monitorIntervalMinutes', 'webServicePrincipalId')
     foreach ($k in $provided.Keys) {
-        if (-not $existing -or $Reset -or $owned -contains $k) { $settings[$k] = $provided[$k] }
+        if (-not $existing -or $Reset -or $owned -contains $k) {
+            # A schedule may be given only in part, such as just the days.
+            if ($k -eq 'addSchedule') { foreach ($s in @($provided.addSchedule.Keys)) { $settings.addSchedule[$s] = $provided.addSchedule[$s] } }
+            else { $settings[$k] = $provided[$k] }
+        }
     }
     # Earlier versions could store a Windows time zone ID, which the web app rejects.
-    if ("$($settings.addSchedule.timeZone)" -match '\s' -and $provided.addSchedule.timeZone) {
-        $settings.addSchedule.timeZone = $provided.addSchedule.timeZone
+    if ("$($settings.addSchedule.timeZone)" -match '\s') {
+        $iana = $null
+        if ($provided.addSchedule.timeZone) { $settings.addSchedule.timeZone = $provided.addSchedule.timeZone }
+        elseif ([TimeZoneInfo]::TryConvertWindowsIdToIanaId([string]$settings.addSchedule.timeZone, [ref]$iana)) { $settings.addSchedule.timeZone = $iana }
     }
     $invalid = Test-ExLicSettings $settings
     if ($invalid.Count) { throw "Invalid settings: $($invalid -join ', ')" }

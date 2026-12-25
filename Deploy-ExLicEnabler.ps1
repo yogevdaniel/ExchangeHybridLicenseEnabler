@@ -1,7 +1,9 @@
 # Deploys ExchangeHybridLicenseEnabler. Kept parseable by Windows PowerShell 5.1 so it can explain the version requirement.
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$ParameterFile,
+    [Alias('ParameterFile')]
+    [string]$ConfigFile,
+    [switch]$Console,
     [string]$TenantId,
     [string]$ApplicationId,
     [string]$CertificateThumbprint,
@@ -16,9 +18,6 @@ if ($PSVersionTable.PSVersion -lt [version]'7.4') {
     Write-Host 'Install it with:  winget install --id Microsoft.PowerShell --source winget'
     Write-Host 'Then run this script again with pwsh.'
     exit 1
-}
-if ($ApplicationId -and -not ($CertificateThumbprint -and $TenantId)) {
-    throw 'App-only sign-in needs -TenantId, -ApplicationId and -CertificateThumbprint.'
 }
 
 $ErrorActionPreference = 'Stop'

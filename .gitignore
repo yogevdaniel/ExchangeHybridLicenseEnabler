@@ -3,6 +3,7 @@ node_modules/
 *.local.json
 exlic-manifest-*.json
 deploy.parameters.json
+ExLic.config.*.json
 release/
 webapp/client/dist/
 webapp/server/dist/

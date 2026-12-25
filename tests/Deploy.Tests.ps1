@@ -210,26 +210,68 @@ Describe 'S1: the setup runbook exists only while deploying' {
     }
 }
 
-Describe 'Upgrade defaults' {
-    It 'offers the region of the existing resources, not of their resource group' {
-        InModuleScope ExLic.Deploy {
-            Mock Write-ExLicLog {}
-            Mock Set-AzContext {}
-            Mock Get-AzContext { @{ Tenant = @{ Id = 't' } } }
-            Mock Read-ExLicValue { $Default }
-            Mock Get-ExLicExistingManifest { @{ answers = @{ location = 'swedencentral' } } }
-            Mock Invoke-ExLicArm {
-                if ($Path -like '*/locations?*') { return @{ value = @('swedencentral', 'ukwest' | ForEach-Object { @{ name = $_; displayName = $_; metadata = @{ regionType = 'Physical' } } }) } }
-                if ($Path -like '*/resourcegroups/*') { return @{ location = 'ukwest' } }
-                @{ value = @(@{ subscriptionId = 's'; displayName = 's'; tenantId = 't'; state = 'Enabled' }) }
-            }
-            Mock Select-ExLicItem {
-                if ($Name -ne 'location') { return $Items[0] }
-                $script:offeredRegion = $Default.name
-                throw 'stop'
-            }
-            { Read-ExLicAnswers -SignedIn @{} } | Should -Throw 'stop'
-            $script:offeredRegion | Should -Be 'swedencentral'
+Describe 'N2: setup questions' {
+    BeforeAll {
+        $global:N2 = @{}
+        Mock -ModuleName ExLic.Deploy Write-ExLicLog {}
+        Mock -ModuleName ExLic.Deploy Get-AzContext { @{ Tenant = @{ Id = 't' } } }
+        Mock -ModuleName ExLic.Deploy Get-ExLicExistingManifest { $global:N2.manifest }
+        Mock -ModuleName ExLic.Deploy Invoke-ExLicArm {
+            if ($Path -like '/subscriptions[?]*') { return @{ value = $global:N2.subscriptions } }
+            if ($Path -like '*/locations[?]*') { return @{ value = @('westeurope', 'swedencentral' | ForEach-Object { @{ name = $_; displayName = $_; metadata = @{ regionType = 'Physical' } } }) } }
+            if ($Path -like '*/resourcegroups/*') { return @{ location = 'westeurope' } }
+            @{ value = @() }
         }
+        Mock -ModuleName ExLic.Deploy Invoke-ExLicGraph {
+            if ($Path -eq 'subscribedSkus') {
+                return @{ value = @('SPE_E5', 'SPE_E3' | ForEach-Object { @{ skuId = $_; skuPartNumber = $_; consumedUnits = 0; prepaidUnits = @{ enabled = 3 }; servicePlans = @(@{ servicePlanName = 'EXCHANGE_S_ENTERPRISE'; appliesTo = 'User' }) } }) }
+            }
+            if ($Path -like 'users/*') { return @{ id = 'u' } }
+            @{ value = @() }
+        }
+        # A question loop that never settles fails instead of hanging.
+        Mock -ModuleName ExLic.Deploy Select-ExLicItem { $global:N2.asked += @($Title); if ($global:N2.asked.Count -gt 20) { throw 'asked too often' }; $Items[0] }
+        Mock -ModuleName ExLic.Deploy Read-Host { $global:N2.asked += @($Prompt); if ($global:N2.asked.Count -gt 20) { throw 'asked too often' }; '' }
+        function Get-Answers {
+            param([hashtable]$Provided, $Manifest, [int]$Subscriptions = 2, [switch]$Force)
+            $global:N2.asked = @(); $global:N2.manifest = $Manifest
+            $global:N2.subscriptions = @(1..$Subscriptions | ForEach-Object { @{ subscriptionId = "s$_"; displayName = "Sub $_"; tenantId = 't'; state = 'Enabled' } })
+            InModuleScope ExLic.Deploy -Parameters @{ p = $Provided; f = [bool]$Force } {
+                param($p, $f)
+                $script:Run.Options = @{ Force = $f }; $script:Run.Params = $p
+                (Get-ExLicDeploymentAnswers -SignedIn @{ upn = 'admin@contoso.com' } -Provided $p).answers
+            }
+        }
+    }
+
+    AfterAll { Remove-Variable N2 -Scope Global }
+
+    It 'asks a fresh console install only for subscription, region, license and advanced options' {
+        $answers = Get-Answers @{}
+        $global:N2.asked | Should -Be 'Azure subscription', 'Azure region', 'License (with a mailbox plan)', 'Change advanced options? [y/N]'
+        $answers.resourceGroup | Should -Be 'rg-exlic'
+        $answers.webAdminUpn | Should -Be 'admin@contoso.com'
+    }
+
+    It 'asks nothing with a complete config' {
+        $null = Get-Answers @{ subscriptionId = 's1'; location = 'westeurope'; skuPartNumber = 'SPE_E5'; acceptPermissions = $true }
+        $global:N2.asked | Should -BeNullOrEmpty
+    }
+
+    It 'asks again only for the failing value' {
+        $null = Get-Answers @{ subscriptionId = 's1'; location = 'mars'; skuPartNumber = 'SPE_E5'; acceptPermissions = $true }
+        $global:N2.asked | Should -Be 'Azure region'
+    }
+
+    It 'reuses the saved answers on upgrade, including the region of the existing resources' {
+        $manifest = @{ answers = @{ location = 'swedencentral'; skuPartNumber = 'SPE_E5'; skuId = 'SPE_E5'; webAdminUpn = 'a@contoso.com' } }
+        $answers = Get-Answers @{} -Manifest $manifest -Subscriptions 1
+        $global:N2.asked | Should -BeNullOrEmpty
+        $answers.location | Should -Be 'swedencentral'
+    }
+
+    It 'stops an unattended run with every problem listed and asks nothing' {
+        { Get-Answers @{ subscriptionId = 's1'; location = 'mars' } -Force } | Should -Throw '*3 problem*'
+        $global:N2.asked | Should -BeNullOrEmpty
     }
 }
