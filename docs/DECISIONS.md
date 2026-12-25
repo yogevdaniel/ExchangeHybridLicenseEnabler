@@ -28,4 +28,6 @@
 - **Ownership markers** (resource group tag, group description, app tag, administrative unit description) let rerun and removal work after a partially failed deployment.
 - **Regions** may have Automation or App Service quota limits; pick another region if deployment reports a quota error.
 - **Azure resources use the prefix**; one deployment per prefix and tenant, because the app name, administrative unit and Exchange role group are tenant wide.
+- **The setup window is WPF from PowerShell 7**, so nothing extra is downloaded. Closing it during the installation stops at the next request, so the setup runbook is still removed. Sign-in tries the Windows account window, then the browser, then a device code: the Graph module no longer allows turning the Windows window off.
+- **A duplicate can be decided by an Admin in every mode**, also in `ReportOnly`, where it additionally raises an alert.
 - **Setup asks only what creates resources or needs a privileged sign-in.** Operational settings are set in the web app; the license, group and engine interval stay in setup because changing them needs permissions the web app must not have.

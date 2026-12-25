@@ -143,10 +143,16 @@ function Invoke-ExLicSignIn {
         try { return & $Action $device }
         catch {
             $message = $_.Exception.Message
-            if (-not $browser -and -not $device -and $message -match 'window handle|\bWAM\b|broker') {
-                $browser = $true
-                Write-ExLicLog 'The Windows sign-in window is not available; using the browser.' Warn
-                Disable-ExLicWam
+            if (-not $device -and $message -match 'window handle|\bWAM\b|broker') {
+                if ($browser) {
+                    # Recent Graph modules always use the Windows window, so a code is the only way left.
+                    Write-ExLicLog 'Browser sign-in is not available either; using a code.' Warn
+                    $device = $true
+                } else {
+                    Write-ExLicLog 'The Windows sign-in window is not available; using the browser.' Warn
+                    $browser = $true
+                    Disable-ExLicWam
+                }
                 continue
             }
             if (-not (Test-ExLicWindow)) { throw }

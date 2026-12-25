@@ -22,6 +22,7 @@ flowchart LR
 |-----------|---------|
 | `Invoke-ExLicEngine` runbook (PowerShell 7.4) | All state changes: preflight, additions, monitoring, remediation, web requests. |
 | `Initialize-ExLicDeployment` runbook | Deployment only: seeds settings and runs health checks. Deployment deletes it when it finishes, because the web identity can start any published runbook in the account. |
+| Setup window (`scripts/ExLic.Window.*`) | Shows questions and progress on Windows. The deployment runs in a background runspace and exchanges messages with the window through a bridge; the console uses the same schema and checks (`ExLic.Setup.psm1`). |
 | Web app | Reads tables, writes request rows, starts the engine. Never calls Exchange or changes groups. |
 | Storage tables | `config`, `users`, `requests`, `audit`, `metrics`, `locks`. Entra authentication only, shared keys disabled. |
 | Network security perimeter | Lets only identities from this subscription reach storage, while public network access stays closed. |
@@ -38,6 +39,8 @@ Until an Admin completes **First Setup** (`setupCompletedUtc` in the settings ro
 6. **Add** the next batch when the schedule is due. A user that fails preflight is `Blocked`; a temporary failure (a check that could not run, or no free seat) keeps the user `Queued` and retries later, and the batch stops when seats run out or after three consecutive check failures.
 7. Update status, alerts and daily metrics.
 
+Azure Automation stops a cloud job after three hours, so monitoring, cleanup and additions each have a time budget (60, 45 and 45 minutes). Members are checked longest-unchecked first, and a run that ends early reports how many are left; the next run starts with them.
+
 ## User states
 
 ```mermaid
@@ -51,7 +54,10 @@ stateDiagram-v2
     Added --> NeedsReview: uncertain
     Duplicate --> Remediating
     NeedsReview --> Duplicate: Admin approves
+    Duplicate --> Kept: Admin keeps mailbox
     NeedsReview --> Kept: Admin keeps mailbox
+    Kept --> NeedsReview: Admin returns it to review
+    Kept --> Removed: left the group
     Remediating --> Remediated
     Remediating --> NeedsReview: hold, other plan, timeout
     Remediated --> Removed: Operator clears block

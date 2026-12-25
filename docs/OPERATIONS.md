@@ -4,6 +4,10 @@
 
 On a new installation (or after `-ResetSettings`) the web app opens on **First Setup** for Admins: mode, schedule, batch sizes and safety limits, with recommended values pre-selected (the mode is `ApprovalRequired`). Until an Admin finishes it, the engine only detects and previews: no additions, queueing, approvals or deletions, even if the web app is bypassed. Upgrades of existing deployments are not interrupted.
 
+## Guide in the app
+
+The **Guide** page explains the purpose of the app, every page, role, user state and reason, and each setting with its default, limits and effect. The information button next to a setting shows the same text.
+
 ## Daily use
 
 1. **Rollout**: choose users (search, CSV with a `upn` column, or a source group), run preflight, queue the passing users.
@@ -20,6 +24,8 @@ With an `alertEmail` in setup, Azure Monitor emails when an engine job fails, no
 | Additions paused (circuit breaker) | Find the common cause (usually `ExchangeGuid` sync), then **Resume** (Admin). |
 | Users waiting for review | Open the review queue. Check evidence before approving: deletion is irreversible. |
 | Added outside the app | Add users through the app; outside users are never deleted automatically. |
+| Duplicate mailboxes were found (`ReportOnly`) | Decide in the review queue: approve the deletion or keep the mailbox. |
+| Group members were not checked | The last run used its time. The next run continues; if it repeats, raise the protected users check interval. |
 | Run failed | Open the Automation job output, or query `AzureDiagnostics` in Log Analytics. |
 
 ## Troubleshooting
@@ -35,6 +41,8 @@ With an `alertEmail` in setup, Azure Monitor emails when an engine job fails, no
 | Runbook 403 on storage | RBAC propagation (retried automatically). Check the perimeter association if it persists. |
 | Exchange module errors in the runbook | The module is pinned to 3.9.2 because 3.10+ needs PowerShell 7.6. |
 | "Another run holds the lock" | A job is running or was killed; its lease expires after 15 minutes. |
+| Setup window does not open | Windows with a desktop is needed. Setup continues in the console; `-Console` chooses it directly. |
+| Sign-in window does not appear | It can be behind the setup window. After a failed sign-in choose **Use a code instead**, or start setup with `-UseDeviceAuthentication`. |
 | User stuck in `Remediating` | License removal can take hours; runs resume automatically. After `remediationTimeoutHours` it goes to review. |
 
 ## Upgrade

@@ -373,6 +373,11 @@ Describe 'N3: questions answered in the setup window' {
             }
             $script:used | Should -Be $false, $false, $true
             Should -Invoke Disable-ExLicWam -Times 1 -Exactly
+            # The Graph module can ignore the browser setting.
+            $script:Run.Options.UseDeviceAuthentication = $false
+            $script:used = @()
+            Invoke-ExLicSignIn 'Microsoft Graph' { param($Device) $script:used += $Device; if (-not $Device) { throw 'A window handle must be configured.' } }
+            $script:used | Should -Be $false, $false, $true
         }
     }
 

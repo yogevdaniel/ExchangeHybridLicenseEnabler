@@ -79,7 +79,7 @@ The default mode is `ApprovalRequired`: nothing is deleted without an Admin's ap
 
 ### One command: download, extract and deploy
 
-Paste into PowerShell on Windows. It installs PowerShell 7 with `winget` if it is missing, downloads the latest release and starts the deployment. No GitHub account is needed.
+Paste into PowerShell on Windows. It installs PowerShell 7 with `winget` if it is missing, downloads the latest release, checks its SHA-256 and opens the setup window. No GitHub account is needed.
 
 ```powershell
 & {
@@ -94,6 +94,9 @@ Paste into PowerShell on Windows. It installs PowerShell 7 with `winget` if it i
   $null = New-Item -ItemType Directory -Force $dir
   $url = 'https://github.com/yogevdaniel/ExchangeHybridLicenseEnabler/releases/latest/download/ExchangeHybridLicenseEnabler.zip'
   Invoke-WebRequest $url -OutFile "$dir\ExLic.zip" -UseBasicParsing
+  Invoke-WebRequest "$url.sha256" -OutFile "$dir\ExLic.zip.sha256" -UseBasicParsing
+  $expected = ((Get-Content "$dir\ExLic.zip.sha256" -Raw).Trim() -split '\s+')[0]
+  if ((Get-FileHash "$dir\ExLic.zip" -Algorithm SHA256).Hash -ne $expected) { throw 'The downloaded file is damaged or was changed. Try again.' }
   Expand-Archive -LiteralPath "$dir\ExLic.zip" -DestinationPath $dir
   Set-Location (Get-ChildItem $dir -Directory | Select-Object -First 1).FullName
   Get-ChildItem -Recurse -File | Unblock-File
@@ -101,7 +104,7 @@ Paste into PowerShell on Windows. It installs PowerShell 7 with `winget` if it i
 }
 ```
 
-The files and the deployment log stay in `%USERPROFILE%\ExLicEnabler\<timestamp>\`.
+The checksum finds a damaged or replaced file; it does not protect against a compromised GitHub account. The files and the deployment log stay in `%USERPROFILE%\ExLicEnabler\<timestamp>\`.
 
 ### From a downloaded ZIP
 
@@ -113,11 +116,13 @@ Get-ChildItem -Recurse | Unblock-File
 ./Deploy-ExLicEnabler.ps1
 ```
 
-The script signs you in (MFA supported), then asks only for what it cannot choose itself: the subscription (if you have several), the region, the license (if several fit) and approval of the permissions it lists. Advanced options (name prefix, group, service plans, App Service size, engine interval, first web Admin, alert email) have defaults; answer `y` to **Change advanced options?** to see them. Mode, schedule, batch sizes and safety limits are set in the web app. It is safe to rerun after a failure or as an upgrade; an upgrade reuses the saved choices.
+Setup opens a window. Add `-Console` (or `"console": true` in the config file) to answer in the console instead; that is also used with `-Force` and when no desktop is available. Keep the PowerShell window open while the setup window works.
+
+It signs you in (MFA supported), then asks only for what it cannot choose itself: the subscription (if you have several), the region, the license (if several fit) and approval of the permissions it lists. **Advanced options** (name prefix, group, service plans, App Service size, engine interval, first web Admin, alert email) have defaults. Mode, schedule, batch sizes and safety limits are set in the web app. It is safe to rerun after a failure or as an upgrade; an upgrade reuses the saved choices.
 
 ### Config file
 
-Fill in `ExLic.config.json` next to the script (every key is explained inside it), or pass another file with `-ConfigFile`. Setup asks only for values that are missing or invalid, and reports all problems together. With every value and `"acceptPermissions": true` there are no questions, only the sign-in.
+To install without questions, download the ZIP instead of using the one command, and fill in `ExLic.config.json` next to the script (every key is explained inside it) before you run it. You can also pass another file with `-ConfigFile`, or load one in the setup window. Setup asks only for values that are missing or invalid, and reports all problems together. With every value and `"acceptPermissions": true` there are no questions, only the sign-in.
 
 Unattended: add `-Force`. Nothing is asked; if anything is missing or invalid, every problem is printed and nothing is changed. `-Force` does not imply the approvals `acceptPermissions`, `allowGroupWithMembers`, `allowBroadGroupPermission` or `allowBroadExchangeRole`. Certificate app-only sign-in: `tenantId`, `applicationId` and `certificateThumbprint` (in the file or as parameters). The parameter files of earlier versions still work (`-ParameterFile`).
 
@@ -146,7 +151,8 @@ Invoke-Pester tests                                  # Pester 5+
 Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 cd webapp; npm install; npm test; npm run build      # commit webapp/dist
 az bicep build --file infra/main.bicep --outfile infra/main.json
-./scripts/New-ExLicRelease.ps1 -Version 1.0.0
+cd webapp; npm version 1.2.0 --no-git-tag-version    # the only place the version is kept
+./scripts/New-ExLicRelease.ps1                       # runs every check, then packages; attach all four files in release\ to the GitHub release
 ```
 
 `cd webapp; npm run dev` starts the UI with fake data (`?role=Reader|Operator|Admin`).

@@ -34,7 +34,7 @@ No Exchange permissions and no ability to change groups.
 |------|-----|
 | Reader | View everything. |
 | Operator | Also: preflight, queue, dequeue, recheck, clear blocks, run now. |
-| Admin | Also: approve or reject deletions, change settings, reset the circuit breaker. |
+| Admin | Also: complete First Setup, approve or reject deletions, return a kept mailbox to review, change settings, reset the circuit breaker. |
 
 The app registration requires assignment; only assigned users can sign in. The first Admin is chosen during deployment.
 Sign-in consent is granted for `openid profile offline_access` only.
