@@ -33,6 +33,7 @@ export interface Evidence {
   folders: string[];
   holds: string[];
   licenseSources: string[];
+  softDeleted?: { exchangeGuid: string; holds: string[] }[];
   migration?: string | null;
   errors: string[];
 }

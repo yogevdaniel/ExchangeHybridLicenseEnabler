@@ -25,6 +25,12 @@ export function Evidence({ evidence }: { evidence: EvidenceData }) {
       <dt>{t('evidence.size')}</dt><dd>{evidence.size ? <Ltr>{evidence.size}</Ltr> : na}</dd>
       <dt>{t('evidence.folders')}</dt><dd>{list(evidence.folders.map((f) => <Ltr>{f}</Ltr>))}</dd>
       <dt>{t('evidence.holds')}</dt><dd>{list(evidence.holds.map(hold))}</dd>
+      {!!evidence.softDeleted?.length && (
+        <>
+          <dt>{t('evidence.softDeleted')}</dt>
+          <dd>{list(evidence.softDeleted.map((m) => <>{guid(m.exchangeGuid)}{m.holds.length > 0 && <> ({m.holds.join(', ')})</>}</>))}</dd>
+        </>
+      )}
       <dt>{t('evidence.licenseSources')}</dt><dd>{list(evidence.licenseSources.map((s) => <Ltr className="small">{s}</Ltr>))}</dd>
       <dt>{t('evidence.migration')}</dt><dd>{evidence.migration ? <Ltr>{evidence.migration}</Ltr> : t('common.none')}</dd>
       {evidence.errors.length > 0 && <><dt>{t('evidence.errors')}</dt><dd>{list(evidence.errors.map((e) => <bdi>{e}</bdi>))}</dd></>}

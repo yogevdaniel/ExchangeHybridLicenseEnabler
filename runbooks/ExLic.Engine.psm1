@@ -83,6 +83,7 @@ $script:ReasonText = @{
     ApprovalRequired        = @('Remediation mode requires approval.', 'An Admin can approve the deletion in the review queue.')
     EvidenceChanged         = @('The mailbox changed after it was reviewed ({0}).', 'Review the new evidence before approving again.')
     ApprovalExpired         = @('The approval expired before the deletion could start.', 'Review the mailbox and approve again.')
+    OtherPreviousMailbox    = @('Another previous cloud mailbox exists ({0}); clearing would purge it too.', 'Restore or permanently remove the other mailbox, then recheck.')
 }
 
 # A deletion must start within this time after an Admin approves it.
@@ -195,12 +196,22 @@ function Get-ExLicClassification {
     if ($Facts.errors.Count) { $reasons += New-ExLicReason CheckFailed @($Facts.errors -join '; ') }
     if (-not $known.Count) { $reasons += New-ExLicReason NoBaseline }
     if ($AddedOutside) { $reasons += New-ExLicReason AddedOutside }
+    $others = @(Get-ExLicOtherMailboxes -Mailbox $mbx -Expected $mbx.exchangeGuid)
+    if ($others.Count -or "$($mbx.previousType)" -like '*Mailbox') {
+        $reasons += New-ExLicReason OtherPreviousMailbox @($(if ($others.Count) { $others -join ', ' } else { "$($mbx.previousType)" }))
+    }
     $holds = @(Get-ExLicHolds -Mailbox $mbx -OrgHolds $Facts.orgHolds -TreatOrgRetentionAsHold $TreatOrgRetentionAsHold)
     if ($holds.Count) { $reasons += New-ExLicReason Hold @($holds -join ', ') }
     if (-not $Facts.content) { $reasons += New-ExLicReason CheckFailed @('mailbox content was not evaluated') }
     elseif ($Facts.content.hasUserContent) { $reasons += New-ExLicReason UserContent @($Facts.content.userItems) }
     if ($reasons.Count) { return [pscustomobject]@{ classification = 'Uncertain'; reasons = $reasons } }
     [pscustomobject]@{ classification = 'Duplicate'; reasons = @((New-ExLicReason Duplicate)) }
+}
+
+function Get-ExLicOtherMailboxes {
+    <# GUIDs of soft-deleted mailboxes other than the expected one. Clearing the previous mailbox purges them all. #>
+    param($Mailbox, [string]$Expected)
+    @($Mailbox.softDeletedMailboxes | Where-Object { $_ -and [string]$_.exchangeGuid -ne $Expected } | ForEach-Object { [string]$_.exchangeGuid })
 }
 
 function Get-ExLicHolds {
@@ -647,6 +658,7 @@ function Get-ExLicMailboxState {
         previousType      = [string]$user.PreviousRecipientTypeDetails
         softDeleted       = $false
         softDeletedHolds  = @()
+        softDeletedMailboxes = @()
         litigationHold    = $false
         inPlaceHolds      = @()
         complianceTagHold = $false
@@ -662,10 +674,11 @@ function Get-ExLicMailboxState {
     $soft = @(Invoke-ExLicExo { Get-Mailbox -SoftDeletedMailbox -Filter "ExternalDirectoryObjectId -eq '$($ObjectId.Replace("'", "''"))'" -ErrorAction Stop } | Where-Object { $_ })
     if ($soft.Count) {
         $state.softDeleted = $true
-        $state.softDeletedHolds = @($soft | ForEach-Object {
+        $state.softDeletedMailboxes = @($soft | ForEach-Object {
                 $sm = ConvertTo-ExLicMailbox $_
-                Get-ExLicHolds -Mailbox $sm -TreatOrgRetentionAsHold $false
+                [pscustomobject]@{ exchangeGuid = $sm.exchangeGuid; holds = @(Get-ExLicHolds -Mailbox $sm -TreatOrgRetentionAsHold $false) }
             })
+        $state.softDeletedHolds = @($state.softDeletedMailboxes | ForEach-Object { $_.holds })
     }
     [pscustomobject]$state
 }
@@ -951,6 +964,7 @@ function New-ExLicEvidence {
         size           = $Facts.content.totalSize
         folders        = @($Facts.content.folders)
         holds          = @(Get-ExLicHolds -Mailbox $mbx -OrgHolds $Facts.orgHolds)
+        softDeleted    = @($mbx.softDeletedMailboxes | Where-Object { $_ })
         licenseSources = @($Facts.sources | ForEach-Object { Format-ExLicSource $_ })
         migration      = $Facts.migration
         errors         = @($Facts.errors)
@@ -973,7 +987,13 @@ function Test-ExLicRemediationSafety {
     <# Re-checked immediately before every destructive step. Approval never overrides a hold or a migration. #>
     param($Facts, $Record, $Settings)
     if ($Facts.errors.Count) { return New-ExLicReason CheckFailed @($Facts.errors -join '; ') }
+    # Once evidence is recorded, only that mailbox may be removed or cleared.
+    $reviewed = if ($Record.remediationStep -and $Record.remediationStep -ne 'Evidence') { [string]$Record.evidence.currentGuid }
+    $expected = if ($Record.approval) { [string]$Record.approval.mailboxGuid } elseif ($reviewed) { $reviewed } else { [string]$Facts.mailbox.exchangeGuid }
+    $others = @(Get-ExLicOtherMailboxes -Mailbox $Facts.mailbox -Expected $expected)
+    if ($others.Count) { return New-ExLicReason OtherPreviousMailbox @($others -join ', ') }
     if (-not $Facts.mailbox.hasMailbox) { return $null }
+    if ($reviewed -and [string]$Facts.mailbox.exchangeGuid -ne $reviewed) { return New-ExLicReason EvidenceChanged @('a different mailbox GUID') }
     $result = Get-ExLicClassification -Facts $Facts -BaselineGuid (Get-ExLicKnownGuids $Record) -AddedOutside ($Record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
     if ($result.classification -eq 'Migrated') { return $result.reasons[0] }
     $hold = @($result.reasons | Where-Object { $_.code -eq 'Hold' })
@@ -992,10 +1012,24 @@ function Test-ExLicRemediationSafety {
     $null
 }
 
+function Test-ExLicWaitingMailbox {
+    <# The mailbox can stay live for hours while the license is removed, so every check runs again until it is gone. #>
+    param($Record, $Settings)
+    $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
+    if ($facts.errors.Count) { return $false }
+    if (-not $facts.mailbox.hasMailbox) { return $true }
+    $problem = Test-ExLicRemediationSafety -Facts $facts -Record $Record -Settings $Settings
+    if (-not $problem) { return $true }
+    $Record.evidence = New-ExLicEvidence -Facts $facts -Record $Record
+    Set-ExLicNeedsReview $Record $problem
+    $false
+}
+
 function Invoke-ExLicRemediationStep {
     <# Runs one step. Returns $true to continue with the next step, $false to wait for a later run. #>
     param($Record, $Settings, $Status)
     $step = $Record.remediationStep
+    if ($step -in 'VerifyNoOtherPlan', 'Delicensing', 'WaitForMailUser' -and -not (Test-ExLicWaitingMailbox -Record $Record -Settings $Settings)) { return $false }
     switch ($step) {
         'Evidence' {
             $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
@@ -1055,6 +1089,9 @@ function Invoke-ExLicRemediationStep {
             $mbx = Get-ExLicMailboxState -ObjectId $Record.id
             if ($mbx.hasMailbox) { $Record.remediationStep = 'WaitForMailUser'; Save-ExLicUserState $Record; return $false }
             if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
+            if (-not $Record.evidence.currentGuid) { Set-ExLicNeedsReview $Record (New-ExLicReason CheckFailed @('there is no recorded evidence for this cleanup')); return $false }
+            $others = @(Get-ExLicOtherMailboxes -Mailbox $mbx -Expected ([string]$Record.evidence.currentGuid))
+            if ($others.Count) { Set-ExLicNeedsReview $Record (New-ExLicReason OtherPreviousMailbox @($others -join ', ')); return $false }
             if ((Get-ExLicMigration -Identity $mbx.identity -Upn $Record.upn)) { Set-ExLicNeedsReview $Record (New-ExLicReason MigrationExists); return $false }
             if (($mbx.previousType -and $mbx.previousType -ne 'None') -or $mbx.softDeleted) {
                 Clear-ExLicPreviousMailbox -ObjectId $Record.id
@@ -1085,7 +1122,7 @@ function Invoke-ExLicRemediation {
     $records = @(Get-ExLicUserStates | Where-Object { $_.remediationStep -or $_.state -eq 'Duplicate' })
     foreach ($record in $records) {
         $approved = [bool]$record.approvedBy
-        if ($approved -and -not $record.removedByEngine) {
+        if ($approved -and $record.remediationStep -in $null, '', 'Evidence', 'RemoveFromGroup') {
             $approvedUtc = $record.approval.approvedUtc
             if (-not $approvedUtc -or ((Get-ExLicNow) - ([datetime]$approvedUtc).ToUniversalTime()).TotalHours -gt $script:ApprovalLifetimeHours) {
                 Set-ExLicNeedsReview $record (New-ExLicReason ApprovalExpired)

@@ -121,7 +121,8 @@
     "RemediationTimeout": { "message": "התיקון לא הסתיים בזמן (שלב {0}).", "fix": "יש לבדוק את המשתמש ב-Exchange Online ולאשר שוב." },
     "ApprovalRequired": { "message": "מצב התיקון מחייב אישור.", "fix": "מנהל יכול לאשר את המחיקה בתור לסקירה." },
     "EvidenceChanged": { "message": "התיבה השתנתה לאחר שנסקרה ({0}).", "fix": "יש לסקור את הראיות העדכניות לפני אישור חוזר." },
-    "ApprovalExpired": { "message": "תוקף האישור פג לפני שהמחיקה התחילה.", "fix": "יש לסקור את התיבה ולאשר שוב." }
+    "ApprovalExpired": { "message": "תוקף האישור פג לפני שהמחיקה התחילה.", "fix": "יש לסקור את התיבה ולאשר שוב." },
+    "OtherPreviousMailbox": { "message": "קיימת תיבת ענן קודמת נוספת ({0}); הניקוי ימחק גם אותה.", "fix": "יש לשחזר או להסיר לצמיתות את התיבה האחרת, ואז לבדוק שוב." }
   },
   "alerts": {
     "Paused": "ההוספות מושהות: {0}",
@@ -359,7 +360,8 @@
     "RemediationTimeout": "תם זמן התיקון",
     "ApprovalRequired": "נדרש אישור",
     "EvidenceChanged": "שונה לאחר הסקירה",
-    "ApprovalExpired": "פג תוקף האישור"
+    "ApprovalExpired": "פג תוקף האישור",
+    "OtherPreviousMailbox": "תיבה קודמת נוספת"
   },
   "evidence": {
     "captured": "מועד איסוף",
@@ -371,6 +373,7 @@
     "folders": "תיקיות עם תוכן",
     "holds": "השהיות (Hold)",
     "licenseSources": "מקורות רישוי Exchange",
+    "softDeleted": "תיבות נוספות שנמחקו מחיקה רכה",
     "migration": "העברה",
     "errors": "שגיאות בדיקה"
   },

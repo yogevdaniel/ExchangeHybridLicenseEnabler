@@ -121,7 +121,8 @@
     "RemediationTimeout": { "message": "Remediation did not finish in time (step {0}).", "fix": "Check the user in Exchange Online, then approve again." },
     "ApprovalRequired": { "message": "Remediation mode requires approval.", "fix": "An Admin can approve the deletion in the review queue." },
     "EvidenceChanged": { "message": "The mailbox changed after it was reviewed ({0}).", "fix": "Review the new evidence before approving again." },
-    "ApprovalExpired": { "message": "The approval expired before the deletion could start.", "fix": "Review the mailbox and approve again." }
+    "ApprovalExpired": { "message": "The approval expired before the deletion could start.", "fix": "Review the mailbox and approve again." },
+    "OtherPreviousMailbox": { "message": "Another previous cloud mailbox exists ({0}); clearing would purge it too.", "fix": "Restore or permanently remove the other mailbox, then recheck." }
   },
   "alerts": {
     "Paused": "Additions are paused: {0}",
@@ -359,7 +360,8 @@
     "RemediationTimeout": "Remediation timed out",
     "ApprovalRequired": "Approval required",
     "EvidenceChanged": "Changed after review",
-    "ApprovalExpired": "Approval expired"
+    "ApprovalExpired": "Approval expired",
+    "OtherPreviousMailbox": "Another previous mailbox"
   },
   "evidence": {
     "captured": "Captured",
@@ -371,6 +373,7 @@
     "folders": "Folders with content",
     "holds": "Holds",
     "licenseSources": "Exchange licence sources",
+    "softDeleted": "Other soft-deleted mailboxes",
     "migration": "Migration",
     "errors": "Check errors"
   },

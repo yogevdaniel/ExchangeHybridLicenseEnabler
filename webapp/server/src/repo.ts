@@ -46,7 +46,10 @@ function normalizeUser(user: UserRecord): UserRecord {
     source: user.source === 'Outside' ? 'Outside' : 'App',
     reasons: reasons(user.reasons),
     evidence: e
-      ? { ...e, folders: list(e.folders), holds: list(e.holds), licenseSources: list(e.licenseSources), errors: list(e.errors) }
+      ? {
+        ...e, folders: list(e.folders), holds: list(e.holds), licenseSources: list(e.licenseSources), errors: list(e.errors),
+        softDeleted: list<{ exchangeGuid: unknown; holds: unknown }>(e.softDeleted).map((m) => ({ exchangeGuid: str(m.exchangeGuid), holds: list<string>(m.holds) })),
+      }
       : null,
   };
 }

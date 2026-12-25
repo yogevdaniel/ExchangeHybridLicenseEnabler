@@ -17,7 +17,7 @@ BeforeAll {
         param([string]$Id, [string]$Guid = ([guid]::NewGuid().ToString()), [hashtable]$Mailbox, [object[]]$Licenses = @())
         $global:F.Users[$Id] = @{
             user     = [pscustomobject]@{ id = $Id; userPrincipalName = "$Id@contoso.test"; displayName = $Id; onPremisesSyncEnabled = $true; usageLocation = 'IL'; licenseAssignmentStates = $Licenses }
-            mbx      = @{ recipientType = 'MailUser'; hasMailbox = $false; exchangeGuid = $Guid; previousType = 'None'; softDeleted = $false; softDeletedHolds = @(); litigationHold = $false; inPlaceHolds = @(); complianceTagHold = $false; delayHold = $false }
+            mbx      = @{ recipientType = 'MailUser'; hasMailbox = $false; exchangeGuid = $Guid; previousType = 'None'; softDeleted = $false; softDeletedHolds = @(); softDeletedMailboxes = @(); litigationHold = $false; inPlaceHolds = @(); complianceTagHold = $false; delayHold = $false }
             content  = @{ hasUserContent = $false; userItems = 0; totalItems = 3; totalSize = '10 KB'; folders = @() }
             migration = $null
         }
@@ -29,6 +29,13 @@ BeforeAll {
         param([string]$Id)
         $m = $global:F.Users[$Id].mbx
         $m.hasMailbox = $true; $m.recipientType = 'UserMailbox'; $m.exchangeGuid = [guid]::NewGuid().ToString()
+    }
+
+    # What Exchange does when the license removal completes.
+    function global:Disconnect-FakeMailbox {
+        param([string]$Id)
+        $m = $global:F.Users[$Id].mbx
+        if ($m.hasMailbox) { $m.hasMailbox = $false; $m.recipientType = 'MailUser'; $m.previousType = 'UserMailbox'; $m.softDeleted = $true }
     }
 
     function Add-FakeRequest {
@@ -107,8 +114,7 @@ Describe 'Engine scenarios' {
             if ($global:F.FailRemove) { throw 'simulated Graph failure' }
             if ($global:F.Members.Remove($UserId)) {
                 $global:F.Removed.Add($UserId)
-                $m = $global:F.Users[$UserId].mbx
-                if ($m.hasMailbox) { $m.hasMailbox = $false; $m.recipientType = 'MailUser'; $m.previousType = 'UserMailbox'; $m.softDeleted = $true }
+                if (-not $global:F.SlowDelicense) { Disconnect-FakeMailbox $UserId }
             }
         }
         Mock -ModuleName ExLic.Engine Get-ExLicMailboxState {
@@ -386,6 +392,51 @@ Describe 'Engine scenarios' {
             $s.state | Should -Be 'Added'
             $s.source | Should -Be 'App'
             $s.baselineExchangeGuid | Should -Be $baseline
+        }
+
+        It 'E6: does not purge mail that arrives while the license is being removed' {
+            $global:F.SlowDelicense = $true
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $global:F.Users.dup.content = @{ hasUserContent = $true; userItems = 7; totalItems = 9; totalSize = '1 MB'; folders = @('/Inbox=7') }
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'NeedsReview'
+            Disconnect-FakeMailbox 'dup'
+            Invoke-Run
+            $global:F.Cleared | Should -BeNullOrEmpty
+        }
+
+        It 'E6: stops when a hold is placed while the license is being removed' {
+            $global:F.SlowDelicense = $true
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            $global:F.Users.dup.mbx.litigationHold = $true
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'NeedsReview'
+            (Get-FakeState 'dup').reasons.code | Should -Contain 'Hold'
+        }
+
+        It 'E6: never removes a user who has another soft-deleted mailbox, and records it' {
+            Set-FakeDuplicate 'dup'
+            $old = [guid]::NewGuid().ToString()
+            $global:F.Users.dup.mbx.softDeleted = $true
+            $global:F.Users.dup.mbx.softDeletedMailboxes = @(@{ exchangeGuid = $old; holds = @() })
+            Invoke-Run
+            $global:F.Removed | Should -BeNullOrEmpty
+            $s = Get-FakeState 'dup'
+            $s.reasons.code | Should -Contain 'OtherPreviousMailbox'
+            $s.evidence.softDeleted.exchangeGuid | Should -Contain $old
+        }
+
+        It 'E6: clears only the reviewed mailbox when another one shows up after removal' {
+            $global:F.SlowDelicense = $true
+            Set-FakeDuplicate 'dup'
+            Invoke-Run
+            Disconnect-FakeMailbox 'dup'
+            $global:F.Users.dup.mbx.softDeletedMailboxes = @(@{ exchangeGuid = [guid]::NewGuid().ToString(); holds = @() })
+            Invoke-Run
+            $global:F.Cleared | Should -BeNullOrEmpty
+            (Get-FakeState 'dup').state | Should -Be 'NeedsReview'
         }
 
         It 'takes no action in <mode> mode' -ForEach @(@{ mode = 'ReportOnly'; state = 'Duplicate' }, @{ mode = 'ApprovalRequired'; state = 'NeedsReview' }) {
