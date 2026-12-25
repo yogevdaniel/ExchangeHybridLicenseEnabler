@@ -13,7 +13,7 @@ The deployment script lists these and asks for confirmation before granting them
 | `Exchange.ManageAsApp` | App-only Exchange Online PowerShell. |
 | Exchange `View-Only Recipients` | Recipient, mailbox, folder statistics, migration and delicensing reads. |
 | Exchange `View-Only Configuration` | Organization holds and delicensing setting. |
-| Custom role from `Mail Recipients` | Only `Set-User -PermanentlyClearPreviousMailboxInfo` and `Expedite-Delicensing`. Fallback: Exchange Recipient Administrator. |
+| Custom role from `Mail Recipients` | Only `Set-User -PermanentlyClearPreviousMailboxInfo` and `Expedite-Delicensing`, verified and corrected on every deployment; deployment fails if it cannot be restricted. Fallback: Exchange Recipient Administrator. |
 | Storage Table Data Contributor | State, audit and locks. |
 
 ## Web identity (App Service managed identity)

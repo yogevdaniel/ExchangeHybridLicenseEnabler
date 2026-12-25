@@ -88,6 +88,36 @@ Describe 'D1: licensing a group that already has members' {
     }
 }
 
+Describe 'D2: the custom Exchange role is verified on every run' {
+    BeforeAll {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\scripts\Set-ExLicExchange.ps1'), [ref]$null, [ref]$null)
+        $function = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Repair-ExLicCleanupRole' }, $true)
+        if ($function) { . ([scriptblock]::Create($function.Extent.Text)) }
+        # Simple functions accept the -Confirm switches the script passes.
+        function Get-ManagementRoleEntry { param($Identity) foreach ($n in $global:ExLicRole.Keys) { [pscustomobject]@{ Name = $n; Parameters = $global:ExLicRole[$n] } } }
+        function Set-ManagementRoleEntry { param($Identity, $Parameters) if (-not $global:ExLicRoleFrozen) { $global:ExLicRole[($Identity -split '\\')[1]] = @($Parameters) } }
+        function Add-ManagementRoleEntry { param($Identity, $Parameters) $global:ExLicRole[($Identity -split '\\')[1]] = @($Parameters ?? 'Identity') }
+        function Remove-ManagementRoleEntry { param($Identity) $global:ExLicRole.Remove(($Identity -split '\\')[1]) }
+    }
+
+    BeforeEach { $global:ExLicRoleFrozen = $false }
+
+    AfterAll { Remove-Variable ExLicRole, ExLicRoleFrozen -Scope Global }
+
+    It 'restricts a role left broad by an interrupted run' {
+        $global:ExLicRole = @{ 'Set-User' = @('Identity', 'PermanentlyClearPreviousMailboxInfo', 'Confirm', 'Office', 'Verbose'); 'Set-Mailbox' = @('Identity') }
+        Repair-ExLicCleanupRole -Role 'r'
+        @($global:ExLicRole.Keys | Sort-Object) | Should -Be 'Expedite-Delicensing', 'Set-User'
+        @($global:ExLicRole['Set-User'] | Sort-Object) | Should -Be 'Confirm', 'Identity', 'PermanentlyClearPreviousMailboxInfo'
+    }
+
+    It 'fails when the role cannot be corrected' {
+        $global:ExLicRole = @{ 'Set-User' = @('Identity', 'Office'); 'Expedite-Delicensing' = @('Identity') }
+        $global:ExLicRoleFrozen = $true
+        { Repair-ExLicCleanupRole -Role 'r' } | Should -Throw '*does not match*'
+    }
+}
+
 Describe 'Upgrade defaults' {
     It 'offers the region of the existing resources, not of their resource group' {
         InModuleScope ExLic.Deploy {

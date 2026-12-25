@@ -13,6 +13,37 @@ param(
 $ErrorActionPreference = 'Stop'
 $result = @{}
 $stage = 'connect'
+
+function Repair-ExLicCleanupRole {
+    <# Runs on every deployment: an interrupted earlier run can leave the role with every Set-User parameter. #>
+    param([string]$Role)
+    $cmdlets = 'Expedite-Delicensing', 'Set-User'
+    $parameters = 'Confirm', 'Identity', 'PermanentlyClearPreviousMailboxInfo'
+    $read = {
+        $entries = @(Get-ManagementRoleEntry -Identity "$Role\*")
+        $setUser = @($entries | Where-Object Name -eq 'Set-User').Parameters
+        @{
+            names   = @($entries.Name | Sort-Object)
+            setUser = @($setUser | Where-Object { $_ -and [System.Management.Automation.Cmdlet]::CommonParameters -notcontains $_ } | Sort-Object)
+        }
+    }
+    $now = & $read
+    foreach ($name in $now.names | Where-Object { $cmdlets -notcontains $_ }) {
+        Remove-ManagementRoleEntry -Identity "$Role\$name" -Confirm:$false
+        Write-Output "Removed $name from role $Role."
+    }
+    if ($now.names -notcontains 'Set-User') { Add-ManagementRoleEntry -Identity "$Role\Set-User" -Parameters $parameters -Confirm:$false }
+    elseif (($now.setUser -join ',') -ne ($parameters -join ',')) {
+        Set-ManagementRoleEntry -Identity "$Role\Set-User" -Parameters $parameters -Confirm:$false
+        Write-Output "Restricted Set-User in role $Role."
+    }
+    if ($now.names -notcontains 'Expedite-Delicensing') { Add-ManagementRoleEntry -Identity "$Role\Expedite-Delicensing" -Confirm:$false }
+    $final = & $read
+    if (($final.names -join ',') -ne ($cmdlets -join ',') -or ($final.setUser -join ',') -ne ($parameters -join ',')) {
+        throw "Role $Role does not match the documented permissions (cmdlets: $($final.names -join ', '); Set-User: $($final.setUser -join ', '))."
+    }
+}
+
 try {
     # An old PowerShellGet 1.x in the user's modules creates $PSHOME\Scripts when elevated, which fails for Store installs.
     foreach ($name in 'PackageManagement', 'PowerShellGet') {
@@ -37,9 +68,9 @@ try {
         }
         if (-not (Get-ManagementRole -Identity $role -ErrorAction SilentlyContinue)) {
             New-ManagementRole -Name $role -Parent 'Mail Recipients' -EnabledCmdlets 'Set-User', 'Expedite-Delicensing' | Out-Null
-            Set-ManagementRoleEntry -Identity "$role\Set-User" -Parameters 'Identity', 'PermanentlyClearPreviousMailboxInfo', 'Confirm'
             Write-Output "Created role $role."
         }
+        Repair-ExLicCleanupRole -Role $role
         $roles = 'View-Only Recipients', 'View-Only Configuration', $role
         if (-not (Get-RoleGroup -Identity $group -ErrorAction SilentlyContinue)) {
             New-RoleGroup -Name $group -Roles $roles -Description 'ExchangeHybridLicenseEnabler engine (least privilege).' | Out-Null
