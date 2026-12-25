@@ -34,6 +34,10 @@ jobs:
           name: setup-window
           path: ${{ runner.temp }}\shots
           retention-days: 7
+      - name: Temporary - window pictures in the log
+        if: always()
+        shell: pwsh
+        run: Get-ChildItem "${{ runner.temp }}\shots" -Filter *.png | ForEach-Object { "SHOT $($_.BaseName) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)))" }
       - name: ScriptAnalyzer
         shell: pwsh
         run: |
