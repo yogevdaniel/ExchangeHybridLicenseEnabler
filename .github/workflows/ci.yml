@@ -27,7 +27,8 @@ jobs:
       - name: ScriptAnalyzer
         shell: pwsh
         run: |
-          $issues = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1)
+          # -ErrorAction Stop: an analyzer crash must fail the job, not skip files silently.
+          $issues = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1 -ErrorAction Stop)
           $issues | Format-Table RuleName, ScriptName, Line, Message -AutoSize -Wrap
           if ($issues.Count) { exit 1 }
 
