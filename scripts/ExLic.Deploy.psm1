@@ -30,7 +30,8 @@ function Write-ExLicLog {
     param([string]$Message, [ValidateSet('Info', 'Step', 'Warn', 'Error', 'Success', 'WhatIf')][string]$Level = 'Info')
     $color = @{ Info = 'Gray'; Step = 'Cyan'; Warn = 'Yellow'; Error = 'Red'; Success = 'Green'; WhatIf = 'Magenta' }[$Level]
     $prefix = if ($Level -eq 'WhatIf') { 'WhatIf: ' } elseif ($Level -eq 'Step') { "`n== " } else { '' }
-    Write-Host "$prefix$Message" -ForegroundColor $color
+    if ($script:Run.Options.Bridge) { Send-ExLicMessage $script:Run.Options.Bridge @{ type = 'log'; level = $Level; message = $Message } }
+    else { Write-Host "$prefix$Message" -ForegroundColor $color }
     if ($script:Run.Log) {
         # Tokens never reach this function; redact anything that looks like a JWT anyway.
         $safe = $Message -replace 'eyJ[\w-]+\.[\w-]+\.[\w-]+', '[redacted]'
@@ -42,10 +43,23 @@ function Test-ExLicUnattended { [bool]($script:Run.Options.Force) }
 
 function Test-ExLicWhatIf { [bool]($script:Run.Options.WhatIf) }
 
+function Test-ExLicWindow {
+    <# The setup window runs this module in the background and answers its questions through a bridge. #>
+    [bool]($script:Run.Options.Bridge)
+}
+
+function Assert-ExLicNotStopped {
+    <# Closing the window stops at the next request, so cleanup in finally blocks still runs. #>
+    if ((Test-ExLicWindow) -and $script:Run.Options.Bridge.Stop -and -not $script:Run.CleaningUp) {
+        throw 'Stopped. Run setup again to continue from the completed steps.'
+    }
+}
+
 function Confirm-ExLicStep {
     param([string]$Question)
     if (Test-ExLicWhatIf) { return $true }
     if (Test-ExLicUnattended) { return $true }
+    if (Test-ExLicWindow) { return (Request-ExLicReply $script:Run.Options.Bridge @{ type = 'confirm'; message = $Question }).choice -eq 'yes' }
     $answer = Read-Host "$Question [y/N]"
     $answer -match '^(y|yes)$'
 }
@@ -101,7 +115,7 @@ function Select-ExLicItem {
 #region Modules, sign-in and REST
 
 function Install-ExLicModules {
-    $required = @{ 'Az.Accounts' = '5.0.0'; 'Microsoft.Graph.Authentication' = '2.20.0'; 'ExchangeOnlineManagement' = '3.5.0' }
+    $required = @{ 'Az.Accounts' = '5.0.0'; 'Microsoft.Graph.Authentication' = '2.20.0'; 'ExchangeOnlineManagement' = '3.7.2' }
     $missing = foreach ($name in $required.Keys) {
         if (-not (Get-Module -ListAvailable $name | Where-Object { $_.Version -ge [version]$required[$name] })) { $name }
     }
@@ -112,8 +126,42 @@ function Install-ExLicModules {
     foreach ($name in $missing) { Install-Module $name -Scope CurrentUser -Repository PSGallery -MinimumVersion $required[$name] -Force -AllowClobber }
 }
 
+function Disable-ExLicWam {
+    <# Browser sign-in for this process, when the Windows account window cannot be shown. #>
+    if ((Get-Command Update-AzConfig -ErrorAction SilentlyContinue).Parameters.EnableLoginByWam) { Update-AzConfig -EnableLoginByWam $false -Scope Process | Out-Null }
+    if ((Get-Command Set-MgGraphOption -ErrorAction SilentlyContinue).Parameters.DisableLoginByWAM) { Set-MgGraphOption -DisableLoginByWAM $true }
+}
+
+function Invoke-ExLicSignIn {
+    <# Interactive sign-in. $Action receives $true when it must use a device code. #>
+    param([string]$What, [scriptblock]$Action)
+    $device = [bool]$script:Run.Options.UseDeviceAuthentication
+    $browser = $false
+    while ($true) {
+        Assert-ExLicNotStopped
+        Write-ExLicLog "Sign in to $What..."
+        try { return & $Action $device }
+        catch {
+            $message = $_.Exception.Message
+            if (-not $browser -and -not $device -and $message -match 'window handle|\bWAM\b|broker') {
+                $browser = $true
+                Write-ExLicLog 'The Windows sign-in window is not available; using the browser.' Warn
+                Disable-ExLicWam
+                continue
+            }
+            if (-not (Test-ExLicWindow)) { throw }
+            Write-ExLicLog "Sign-in to $What failed: $message" Warn
+            $reply = Request-ExLicReply $script:Run.Options.Bridge @{ type = 'choice'; message = "Sign-in to $What failed.`n`n$message"; choices = @('retry', 'deviceCode', 'cancel') }
+            if ($reply.choice -eq 'cancel') { throw 'Cancelled.' }
+            if ($reply.choice -eq 'deviceCode') { $device = $true; $script:Run.Options.UseDeviceAuthentication = $true }
+        }
+    }
+}
+
 function Connect-ExLicCloud {
     $o = $script:Run.Options
+    # Trying again in the same window keeps the sign-in.
+    if ($o.Retry -and $script:Run.Connected) { return }
     Import-Module Az.Accounts, Microsoft.Graph.Authentication
     Disable-AzContextAutosave -Scope Process | Out-Null
     # The script asks for the subscription itself, so hide the second picker that Connect-AzAccount shows.
@@ -128,18 +176,23 @@ function Connect-ExLicCloud {
         Connect-AzAccount @az -ServicePrincipal -ApplicationId $o.ApplicationId -CertificateThumbprint $o.CertificateThumbprint -Scope Process -WarningAction SilentlyContinue | Out-Null
         Connect-MgGraph @mg -ClientId $o.ApplicationId -CertificateThumbprint $o.CertificateThumbprint
     } else {
-        Write-ExLicLog 'Sign in to Azure...'
-        if ($o.UseDeviceAuthentication) { $az.UseDeviceAuthentication = $true; $mg.UseDeviceCode = $true }
-        Connect-AzAccount @az -Scope Process -WarningAction SilentlyContinue | Out-Null
-        Write-ExLicLog 'Sign in to Microsoft Graph...'
+        Invoke-ExLicSignIn 'Azure' {
+            param($Device)
+            if ($Device) { Connect-AzAccount @az -UseDeviceAuthentication -Scope Process | Out-Null }
+            else { Connect-AzAccount @az -Scope Process -WarningAction SilentlyContinue | Out-Null }
+        }
         $mg.TenantId = (Get-AzContext).Tenant.Id
-        Connect-MgGraph @mg -Scopes @(
-            'Application.ReadWrite.All', 'AppRoleAssignment.ReadWrite.All', 'RoleManagement.ReadWrite.Directory',
-            'Group.ReadWrite.All', 'User.Read.All', 'Organization.Read.All', 'AdministrativeUnit.ReadWrite.All',
-            'LicenseAssignment.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All'
-        )
+        Invoke-ExLicSignIn 'Microsoft Graph' {
+            param($Device)
+            Connect-MgGraph @mg -UseDeviceCode:$Device -Scopes @(
+                'Application.ReadWrite.All', 'AppRoleAssignment.ReadWrite.All', 'RoleManagement.ReadWrite.Directory',
+                'Group.ReadWrite.All', 'User.Read.All', 'Organization.Read.All', 'AdministrativeUnit.ReadWrite.All',
+                'LicenseAssignment.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All'
+            )
+        }
     }
     if ((Get-MgContext).TenantId -ne (Get-AzContext).Tenant.Id) { throw 'Azure and Microsoft Graph are signed in to different tenants.' }
+    $script:Run.Connected = $true
 }
 
 function Get-ExLicErrorText {
@@ -152,6 +205,7 @@ function Get-ExLicErrorText {
 
 function Invoke-ExLicArm {
     param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, $Body, [switch]$AllowNotFound)
+    Assert-ExLicNotStopped
     $params = @{ Method = $Method; Path = $Path }
     if ($null -ne $Body) { $params.Payload = ($Body | ConvertTo-Json -Depth 30 -Compress) }
     $r = Invoke-AzRestMethod @params
@@ -165,6 +219,7 @@ function Invoke-ExLicArm {
 
 function Invoke-ExLicGraph {
     param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, $Body, [switch]$AllowNotFound)
+    Assert-ExLicNotStopped
     $params = @{ Method = $Method; Uri = "https://graph.microsoft.com/v1.0/$Path"; OutputType = 'PSObject' }
     if ($null -ne $Body) { $params.Body = ($Body | ConvertTo-Json -Depth 20 -Compress); $params.ContentType = 'application/json' }
     try { Invoke-MgGraphRequest @params }
@@ -187,7 +242,7 @@ function Invoke-ExLicRetry {
         try { return & $Action }
         catch {
             # Quota limits do not fix themselves by waiting.
-            if ($i -ge $Attempts -or $_.Exception.Message -match 'quota') { throw }
+            if ($i -ge $Attempts -or $_.Exception.Message -match 'quota|^Stopped\.') { throw }
             Write-ExLicLog "Waiting for $What to propagate (attempt $i of $Attempts): $($_.Exception.Message)" Warn
             Start-Sleep -Seconds ([math]::Min(120, $Seconds * $i))
         }
@@ -403,7 +458,8 @@ function Write-ExLicSetupProblems {
 
 function Read-ExLicSetupValues {
     <# Asks again only for the values with problems. An empty answer takes the default. #>
-    param([object[]]$Problems, [System.Collections.IDictionary]$Provided, $Context)
+    param([object[]]$Problems, [System.Collections.IDictionary]$Provided, $Context, [System.Collections.IDictionary]$Answers)
+    if (Test-ExLicWindow) { Edit-ExLicWindowValues -Problems $Problems -Provided $Provided -Context $Context -Answers $Answers; return }
     $names = @($Problems.name | Select-Object -Unique)
     # The lists of other values depend on the subscription, so it is settled first.
     if ($names -contains 'subscriptionId') { $names = @('subscriptionId') }
@@ -440,6 +496,51 @@ function Read-ExLicSetupValues {
     }
 }
 
+function Edit-ExLicWindowValues {
+    <# Shows the settings screen. Only what the person changed becomes a given value; the rest keeps following the defaults. #>
+    param([object[]]$Problems, [System.Collections.IDictionary]$Provided, $Context, [System.Collections.IDictionary]$Answers)
+    if (-not $Answers) { $Answers = $Provided }
+    $names = @()
+    if ($Context.subscriptions) { $names = @(Get-ExLicSetupSchema | Where-Object level -in 'Basic', 'Advanced' | ForEach-Object name) }
+    $names += @($Problems | ForEach-Object name | Where-Object { $names -notcontains $_ } | Select-Object -Unique)
+    # The regions depend on the subscription, so it is settled first.
+    if ($Context.subscriptions -and -not $Context.locations) { $names = @($names | Where-Object { $_ -ne 'location' }) }
+    $option = { param($Value, $Label) [pscustomobject]@{ value = "$Value"; label = "$Label" } }
+    $options = @{}
+    if ($Context.subscriptions) { $options.subscriptionId = @($Context.subscriptions | ForEach-Object { & $option $_.subscriptionId "$($_.displayName) ($($_.subscriptionId))" }) }
+    if ($Context.locations) { $options.location = @($Context.locations | ForEach-Object { & $option $_.name "$($_.displayName) ($($_.name))" }) }
+    if ($Context.skus) { $options.skuPartNumber = @($Context.skus | ForEach-Object { & $option $_.skuPartNumber "$($_.skuPartNumber): $($_.free) of $($_.total) seats free" }) }
+    $values = @{}
+    foreach ($name in $names) { $values[$name] = @($Answers[$name]) -join ', ' }
+    # Lists are chosen by value, but a config file may use the display name.
+    $subscription = Find-ExLicOption $Context.subscriptions $values.subscriptionId 'subscriptionId', 'displayName'
+    if ($subscription) { $values.subscriptionId = $subscription.subscriptionId }
+    $location = Find-ExLicOption $Context.locations $values.location 'name', 'displayName'
+    $sku = Find-ExLicOption $Context.skus $values.skuPartNumber 'skuPartNumber', 'skuId'
+    if ($sku) { $values.skuPartNumber = $sku.skuPartNumber }
+    if ($location) { $values.location = $location.name }
+    elseif ($Context.locations -and -not $values.location) { $values.location = (Find-ExLicOption $Context.locations ($Context.resourceGroupLocation ?? 'westeurope') 'name').name }
+
+    $reply = Request-ExLicReply $script:Run.Options.Bridge @{ type = 'values'; names = $names; values = $values; options = $options
+        problems = @($Problems | Where-Object { $_ } | ForEach-Object { @{ name = $_.name; code = $_.code; message = $(if ($_.message) { $_.message } else { 'Choose another value.' }) } }) }
+    Set-ExLicEditedValues -Provided $Provided -Shown $values -Edited $reply.values -Failed @($Problems.name)
+}
+
+function Set-ExLicEditedValues {
+    param([System.Collections.IDictionary]$Provided, $Shown, $Edited, [string[]]$Failed)
+    $changed = @($Edited.Keys | Where-Object { "$($Edited[$_])" -ne "$($Shown[$_])" })
+    foreach ($name in @($Edited.Keys | Where-Object { $changed -contains $_ -or $Failed -contains $_ -or $_ -eq 'location' })) {
+        $value = "$($Edited[$name])".Trim()
+        $type = (Get-ExLicSetupField $name).type
+        if (-not $value) { $Provided.Remove($name) }
+        elseif ($type -eq 'bool') { $Provided[$name] = $value -eq 'true' }
+        else { $Provided[$name] = $value }
+    }
+    # The group is chosen by name or by ID; the one just filled in wins.
+    if ($changed -contains 'managedGroupId' -and $Provided['managedGroupId']) { $Provided.Remove('managedGroupName') }
+    elseif ($changed -contains 'managedGroupName' -and $Provided['managedGroupName']) { $Provided.Remove('managedGroupId') }
+}
+
 function Read-ExLicAdvancedValues {
     param([System.Collections.IDictionary]$Answers, [System.Collections.IDictionary]$Provided)
     foreach ($field in Get-ExLicSetupSchema | Where-Object { $_.level -eq 'Advanced' -and $_.name -ne 'managedGroupId' }) {
@@ -457,6 +558,7 @@ function Read-ExLicAdvancedValues {
 function Import-ExLicSetupValues {
     <# Command line over config file. Format problems are corrected before signing in. #>
     param([hashtable]$Options)
+    if ($Options.Retry -and $script:Run.Provided) { return $script:Run.Provided }
     $path = $Options.ConfigFile
     if (-not $path) {
         $default = Join-Path $Options.Root 'ExLic.config.json'
@@ -473,7 +575,10 @@ function Import-ExLicSetupValues {
         } catch {
             if (Test-ExLicUnattended) { throw }
             Write-ExLicLog $_.Exception.Message Error
-            $choice = Read-Host 'Fix the file and press Enter to retry, C to continue without it, or Q to cancel'
+            $choice = if (Test-ExLicWindow) {
+                $reply = Request-ExLicReply $script:Run.Options.Bridge @{ type = 'choice'; message = "$($_.Exception.Message)`n`nFix the file and try again, or continue without it."; choices = @('retry', 'continueWithoutFile', 'cancel') }
+                @{ retry = ''; continueWithoutFile = 'c'; cancel = 'q' }[$reply.choice]
+            } else { Read-Host 'Fix the file and press Enter to retry, C to continue without it, or Q to cancel' }
             if ($choice -match '^q') { throw 'Cancelled.' }
             if ($choice -match '^c') { break }
         }
@@ -526,7 +631,7 @@ function Resolve-ExLicAnswers {
 
 function Get-ExLicDeploymentAnswers {
     <# Repeats until every value is valid, asking only for what is missing or wrong. #>
-    param($SignedIn, [System.Collections.IDictionary]$Provided)
+    param($SignedIn, [System.Collections.IDictionary]$Provided, [switch]$Edit)
     $tenant = Get-ExLicTenantContext -SignedIn $SignedIn
     if (-not @($tenant.subscriptions).Count) { throw 'The account has no enabled Azure subscription in this tenant.' }
     if (-not @($tenant.skus).Count) { throw 'The tenant has no license with an Exchange mailbox plan.' }
@@ -542,11 +647,13 @@ function Get-ExLicDeploymentAnswers {
         if ($problems.Count) {
             Write-ExLicSetupProblems $problems
             if (Test-ExLicUnattended) { throw "Setup cannot continue: $($problems.Count) problem(s) listed above." }
-            Read-ExLicSetupValues -Problems $problems -Provided $Provided -Context $context
+            Read-ExLicSetupValues -Problems $problems -Provided $Provided -Context $context -Answers $answers
+            if (Test-ExLicWindow) { $askAdvanced = $false; $Edit = $false }
             continue
         }
-        if ($askAdvanced -and -not $previous.found -and $answers['acceptPermissions'] -ne $true) {
-            $askAdvanced = $false
+        if ($Edit -or ($askAdvanced -and -not $previous.found -and $answers['acceptPermissions'] -ne $true)) {
+            $askAdvanced = $false; $Edit = $false
+            if (Test-ExLicWindow) { Edit-ExLicWindowValues -Problems @() -Provided $Provided -Context $context -Answers $answers; continue }
             if ((Read-Host 'Change advanced options? [y/N]') -match '^(y|yes)$') { Read-ExLicAdvancedValues -Answers $answers -Provided $Provided; continue }
         }
         if ($previous.found) { Write-ExLicLog 'Existing deployment found; its choices are reused (upgrade).' Success }
@@ -659,6 +766,29 @@ function Confirm-ExLicGroupMembers {
     if ((Read-Host "Type $count to license all $count member(s), or press Enter to cancel") -ne "$count") { throw 'Cancelled: the managed group has members.' }
 }
 
+function Approve-ExLicDeployment {
+    <# Returns install, back or cancel. #>
+    param($Answers, [System.Collections.IDictionary]$Provided, [scriptblock]$Preview)
+    if (-not (Test-ExLicWindow)) {
+        Confirm-ExLicGroupMembers $Answers
+        if ($Provided['acceptPermissions'] -eq $true -or (Confirm-ExLicStep 'Approve these permissions and deploy?')) { return 'install' }
+        return 'cancel'
+    }
+    $members = if ($Provided['allowGroupWithMembers'] -eq $true) { 0 } else { [int]$Answers.groupMembersToLicense }
+    if ($Provided['acceptPermissions'] -eq $true -and -not $members) { return 'install' }
+    while ($true) {
+        $reply = Request-ExLicReply $script:Run.Options.Bridge @{ type = 'review'; members = $members; group = $Answers.managedGroupName }
+        if ($reply.choice -ne 'preview') { break }
+        & $Preview | Out-Null
+    }
+    if ($reply.choice -eq 'install') {
+        # Remembered for this window only, so trying again after a failure does not ask twice.
+        $Provided['acceptPermissions'] = $true
+        if ($members) { $Provided['allowGroupWithMembers'] = $true }
+    }
+    $reply.choice
+}
+
 function New-ExLicGroupIfNeeded {
     param($Answers, $Manifest)
     if ($Answers.managedGroupId) { return $Answers.managedGroupId }
@@ -749,7 +879,8 @@ function Confirm-ExLicBroadPermission {
     if ("$($script:Run.Params[$Name])" -eq 'True') { Write-ExLicLog "$What Approved by $Name." Warn; return }
     if (Test-ExLicUnattended) { throw "$What To approve it, set $Name to true in the config file." }
     Write-ExLicLog $What Warn
-    if ((Read-Host 'Grant it anyway? [y/N]') -notmatch '^(y|yes)$') { throw "Cancelled: $Name was not approved." }
+    $granted = if (Test-ExLicWindow) { Confirm-ExLicStep "$What`n`nGrant it anyway?" } else { (Read-Host 'Grant it anyway? [y/N]') -match '^(y|yes)$' }
+    if (-not $granted) { throw "Cancelled: $Name was not approved." }
 }
 
 function Remove-ExLicAppRole {
@@ -973,12 +1104,13 @@ function Invoke-ExLicWithSetupRunbook {
         & $Action
         $done = $true
     } finally {
+        $script:Run.CleaningUp = $true
         try {
             $null = Invoke-ExLicArm -Method DELETE -Path "$AutomationId/runbooks/$($script:SetupRunbookName)?api-version=2023-11-01" -AllowNotFound
         } catch {
             Write-ExLicLog "Delete the runbook $($script:SetupRunbookName) from the Automation account: $($_.Exception.Message)" Error
             if ($done) { throw }
-        }
+        } finally { $script:Run.CleaningUp = $false }
     }
 }
 
@@ -1062,12 +1194,41 @@ function Initialize-ExLicRun {
     $script:Run.Options = $Options
     $script:Run.Root = $Options.Root
     $script:Run.Params = @{}
+    $script:Run.Outcome = 'done'; $script:Run.WebUrl = ''; $script:Run.ConfigText = ''
     if ($Options.ParameterFile) {
         $p = Get-Content -LiteralPath $Options.ParameterFile -Raw | ConvertFrom-Json -AsHashtable
         foreach ($k in $p.Keys) { $script:Run.Params[$k] = if ($p[$k] -is [array]) { $p[$k] -join ',' } else { $p[$k] } }
     }
     $script:Run.Log = if ($Options.LogPath) { $Options.LogPath } else { Join-Path (Get-Location) "exlic-$Kind-$(Get-Date -Format 'yyyyMMdd-HHmmss').log" }
     Write-ExLicLog "ExchangeHybridLicenseEnabler $Kind. Log: $($script:Run.Log)"
+}
+
+function Show-ExLicPreview {
+    param($Answers)
+    Write-ExLicLog 'No changes will be made.' WhatIf
+    if (-not $Answers.managedGroupId) { Write-ExLicLog "Create group $($Answers.managedGroupName) and assign $($Answers.skuPartNumber)" WhatIf }
+    if ($Answers.groupMembersToLicense) { Write-ExLicLog "Stop unless approved: $($Answers.groupMembersToLicense) member(s) of $($Answers.managedGroupName) would be licensed without preflight" WhatIf }
+    Write-ExLicLog "Create or update app registration ExLic-$($Answers.namePrefix)-web, administrative unit, Exchange role group, runbook, schedules and web app" WhatIf
+    if ($Answers.resourceGroupExists) {
+        $empty = [guid]::Empty.ToString()
+        Invoke-ExLicTemplate -Answers $Answers -Preview -Parameters @{
+            namePrefix = $Answers.namePrefix; webClientId = $empty; organization = 'example.onmicrosoft.com'; groupId = $empty
+            appServiceSku = $Answers.appServiceSku; location = $Answers.location; alertEmail = [string]$Answers.alertEmail; monitorIntervalMinutes = [int]$Answers.monitorIntervalMinutes
+        }
+    } else { Write-ExLicLog "Create resource group $($Answers.resourceGroup) and deploy infra/main.bicep" WhatIf }
+}
+
+# The steps after approval, in order; the setup window shows their progress.
+$script:DeploymentSteps = @(
+    'Resource providers and resource group', 'Region capacity check', 'Managed group and web app registration', 'Azure resources',
+    'Permissions for the managed identities', 'Exchange Online permissions', 'Group license', 'Runbooks, schedules and settings', 'Web app', 'Health check'
+)
+
+function Get-ExLicDeploymentSteps { $script:DeploymentSteps }
+
+function Get-ExLicRunResult {
+    <# What the setup window shows on its last screen. #>
+    @{ outcome = $script:Run.Outcome; webUrl = $script:Run.WebUrl; log = $script:Run.Log; config = $script:Run.ConfigText; suggestedName = $script:Run.ConfigName }
 }
 
 function Invoke-ExLicDeployment {
@@ -1077,6 +1238,7 @@ function Invoke-ExLicDeployment {
         Write-ExLicLog 'Configuration' Step
         $provided = Import-ExLicSetupValues $Options
         $script:Run.Params = $provided
+        $script:Run.Provided = $provided
         foreach ($pair in @(('TenantId', 'tenantId'), ('ApplicationId', 'applicationId'), ('CertificateThumbprint', 'certificateThumbprint'))) {
             if ($provided[$pair[1]]) { $script:Run.Options[$pair[0]] = $provided[$pair[1]] }
         }
@@ -1089,29 +1251,21 @@ function Invoke-ExLicDeployment {
         Write-ExLicLog "Tenant: $($org.displayName) ($((Get-AzContext).Tenant.Id)). Account: $($signedIn.name)." Success
         Assert-ExLicDirectoryRoles $signedIn
 
-        $setup = Get-ExLicDeploymentAnswers -SignedIn $signedIn -Provided $provided
-        $answers = $setup.answers
-        $firstSetup = ConvertTo-ExLicFirstSetupSettings $provided
-        Set-AzContext -SubscriptionId $answers.subscriptionId -WarningAction SilentlyContinue | Out-Null
-        $subScope = "/subscriptions/$($answers.subscriptionId)"
-        Assert-ExLicAzureRoles -Scope $(if ($answers.resourceGroupExists) { "$subScope/resourceGroups/$($answers.resourceGroup)" } else { $subScope })
-        Show-ExLicSummary -Answers $answers -SignedIn $signedIn -Auto $setup.auto -FirstSetup $firstSetup
-        $rgPath = "$subScope/resourcegroups/$($answers.resourceGroup)"
-
-        if (Test-ExLicWhatIf) {
-            Write-ExLicLog 'No changes will be made.' WhatIf
-            if (-not $answers.managedGroupId) { Write-ExLicLog "Create group $($answers.managedGroupName) and assign $($answers.skuPartNumber)" WhatIf }
-            if ($answers.groupMembersToLicense) { Write-ExLicLog "Stop unless approved: $($answers.groupMembersToLicense) member(s) of $($answers.managedGroupName) would be licensed without preflight" WhatIf }
-            Write-ExLicLog "Create or update app registration ExLic-$($answers.namePrefix)-web, administrative unit, Exchange role group, runbook, schedules and web app" WhatIf
-            if ($answers.resourceGroupExists) {
-                $preview = @{ namePrefix = $answers.namePrefix; webClientId = '00000000-0000-0000-0000-000000000000'; organization = 'example.onmicrosoft.com'; groupId = '00000000-0000-0000-0000-000000000000'; appServiceSku = $answers.appServiceSku; location = $answers.location; alertEmail = [string]$answers.alertEmail; monitorIntervalMinutes = [int]$answers.monitorIntervalMinutes }
-                Invoke-ExLicTemplate -Answers $answers -Parameters $preview -Preview
-            } else { Write-ExLicLog "Create resource group $($answers.resourceGroup) and deploy infra/main.bicep" WhatIf }
-            return
+        $decision = 'back'
+        for ($edit = $false; $decision -eq 'back'; $edit = $true) {
+            $setup = Get-ExLicDeploymentAnswers -SignedIn $signedIn -Provided $provided -Edit:$edit
+            $answers = $setup.answers
+            $firstSetup = ConvertTo-ExLicFirstSetupSettings $provided
+            Set-AzContext -SubscriptionId $answers.subscriptionId -WarningAction SilentlyContinue | Out-Null
+            $subScope = "/subscriptions/$($answers.subscriptionId)"
+            Assert-ExLicAzureRoles -Scope $(if ($answers.resourceGroupExists) { "$subScope/resourceGroups/$($answers.resourceGroup)" } else { $subScope })
+            Show-ExLicSummary -Answers $answers -SignedIn $signedIn -Auto $setup.auto -FirstSetup $firstSetup
+            $rgPath = "$subScope/resourcegroups/$($answers.resourceGroup)"
+            if (Test-ExLicWhatIf) { Show-ExLicPreview $answers; return }
+            if ($Options.ResetSettings) { Write-ExLicLog 'Settings are reset: additions and cleanup pause until an Admin completes First Setup in the web app.' Warn }
+            $decision = Approve-ExLicDeployment -Answers $answers -Provided $provided -Preview { Show-ExLicPreview $answers }
         }
-        Confirm-ExLicGroupMembers $answers
-        if ($Options.ResetSettings) { Write-ExLicLog 'Settings are reset: additions and cleanup pause until an Admin completes First Setup in the web app.' Warn }
-        if ($provided['acceptPermissions'] -ne $true -and -not (Confirm-ExLicStep 'Approve these permissions and deploy?')) { Write-ExLicLog 'Cancelled.' Warn; return }
+        if ($decision -ne 'install') { Write-ExLicLog 'Cancelled.' Warn; $script:Run.Outcome = 'cancelled'; return }
 
         $manifest = Get-ExLicExistingManifest $answers.subscriptionId $answers.resourceGroup $answers.namePrefix
         if (-not $manifest) { $manifest = @{ version = 1; createdUtc = [datetime]::UtcNow.ToString('o'); createdResourceGroup = $false; createdGroup = $false; createdApplication = $false; createdAdministrativeUnit = $false; directoryRoleAssignmentIds = @(); addedGroupLicense = $false } }
@@ -1218,9 +1372,12 @@ function Invoke-ExLicDeployment {
         }
         Write-ExLicLog "`nDeployment complete. Web app: $($outputs.webUrl)" Success
         Write-ExLicLog 'On a new installation (or after -ResetSettings), an Admin opens the web app and completes First Setup; until then nothing is added or deleted.'
-        if (-not (Test-ExLicUnattended) -and (Read-Host 'Save these answers to a config file for next time? [y/N]') -match '^(y|yes)$') {
-            $path = Join-Path (Get-Location) "ExLic.config.$($answers.namePrefix).json"
-            ConvertTo-ExLicConfigText (Merge-ExLicSetupAnswers @($answers, $provided)) | Set-Content -LiteralPath $path
+        $script:Run.Outcome = 'done'; $script:Run.WebUrl = $outputs.webUrl
+        $configText = ConvertTo-ExLicConfigText (Merge-ExLicSetupAnswers @($answers, $provided))
+        $script:Run.ConfigText = $configText; $script:Run.ConfigName = "ExLic.config.$($answers.namePrefix).json"
+        if (-not (Test-ExLicUnattended) -and -not (Test-ExLicWindow) -and (Read-Host 'Save these answers to a config file for next time? [y/N]') -match '^(y|yes)$') {
+            $path = Join-Path (Get-Location) $script:Run.ConfigName
+            $configText | Set-Content -LiteralPath $path
             Write-ExLicLog "Saved $path (approvals are not saved). Use it with -ConfigFile." Success
         }
     } catch {
@@ -1287,8 +1444,9 @@ function Invoke-ExLicRemoval {
     $removeLicense = [bool]$Options.RemoveGroupLicense
     $removeGroup = [bool]$Options.RemoveGroup
     if ($manifest.addedGroupLicense -or $manifest.createdGroup) {
-        $members = @((Invoke-ExLicGraph -Path "groups/$($manifest.groupId)/members?`$select=id" -AllowNotFound).value | Where-Object { $_ })
-        Write-ExLicLog "WARNING: the managed group has $($members.Count) member(s). Removing its license or deleting it removes their Exchange licenses." Warn
+        $group = Invoke-ExLicGraph -Path "groups/$($manifest.groupId)?`$select=id" -AllowNotFound
+        $memberCount = if ($group) { Get-ExLicGroupMemberCount $manifest.groupId } else { 0 }
+        Write-ExLicLog "WARNING: the managed group has $memberCount member(s). Removing its license or deleting it removes their Exchange licenses." Warn
         if (-not (Test-ExLicUnattended) -and -not (Test-ExLicWhatIf)) {
             if ($manifest.addedGroupLicense -and -not $removeLicense) { $removeLicense = (Read-Host 'Remove the license assignment from the group? Type REMOVE to confirm') -ceq 'REMOVE' }
             if ($manifest.createdGroup -and -not $removeGroup) { $removeGroup = (Read-Host 'Delete the group created by the deployment? Type DELETE to confirm') -ceq 'DELETE' }
@@ -1376,4 +1534,4 @@ function Invoke-ExLicRemoval {
     Write-ExLicLog 'Removal complete.' Success
 }
 
-Export-ModuleMember -Function Invoke-ExLicDeployment, Invoke-ExLicRemoval, Test-ExLicAction, Get-ExLicRunbookContent, Initialize-ExLicRun
+Export-ModuleMember -Function Invoke-ExLicDeployment, Invoke-ExLicRemoval, Test-ExLicAction, Get-ExLicRunbookContent, Initialize-ExLicRun, Get-ExLicDeploymentSteps, Get-ExLicRunResult

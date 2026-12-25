@@ -275,3 +275,114 @@ Describe 'N2: setup questions' {
         $global:N2.asked | Should -BeNullOrEmpty
     }
 }
+
+Describe 'N3: questions answered in the setup window' {
+    BeforeEach {
+        InModuleScope ExLic.Deploy {
+            $script:Run.Log = $null
+            $script:Run.CleaningUp = $false
+            $script:Run.Options = @{ Bridge = New-ExLicBridge }
+            $script:bridge = $script:Run.Options.Bridge
+            $script:next = { $m = $null; $null = $script:bridge.Messages.TryDequeue([ref]$m); $m }
+            Mock Read-Host { throw 'The console must not be used.' }
+            Mock Write-Host { throw 'The console must not be used.' }
+        }
+    }
+    AfterEach { InModuleScope ExLic.Deploy { $script:Run.Options = @{} } }
+
+    It 'offers lists for the main values and keeps untouched defaults out of the answers' {
+        InModuleScope ExLic.Deploy {
+            $context = @{
+                subscriptions = @([pscustomobject]@{ subscriptionId = 's1'; displayName = 'Lab' }, [pscustomobject]@{ subscriptionId = 's2'; displayName = 'Prod' })
+                locations     = @([pscustomobject]@{ name = 'westeurope'; displayName = 'West Europe' }, [pscustomobject]@{ name = 'swedencentral'; displayName = 'Sweden Central' })
+                skus          = @([pscustomobject]@{ skuId = 'e5'; skuPartNumber = 'SPE_E5'; free = 3; total = 9 })
+            }
+            $provided = [ordered]@{ subscriptionId = 'Lab' }
+            $answers = [ordered]@{ subscriptionId = 'Lab'; skuPartNumber = 'SPE_E5'; namePrefix = 'exlic'; managedGroupName = 'ExLic-exlic-Exchange' }
+            $script:bridge.Replies.Add(@{ values = @{ subscriptionId = 's1'; location = 'westeurope'; skuPartNumber = 'SPE_E5'; namePrefix = 'exlic'; managedGroupName = 'ExLic-exlic-Exchange'; managedGroupId = '00000000-0000-0000-0000-000000000001' } })
+            Read-ExLicSetupValues -Problems @([pscustomobject]@{ name = 'location'; code = 'Required'; message = 'x' }) -Provided $provided -Context $context -Answers $answers
+            $message = & $script:next
+            $message.type | Should -Be 'values'
+            $message.values.subscriptionId | Should -Be 's1'
+            $message.values.location | Should -Be 'westeurope'
+            $message.options.location.Count | Should -Be 2
+            $message.names | Should -Contain 'alertEmail'
+            $message.names | Should -Not -Contain 'firstSetup.mode'
+            @($provided.Keys | Sort-Object) | Should -Be 'location', 'managedGroupId', 'subscriptionId'
+        }
+    }
+
+    It 'asks only for the failing values before sign-in' {
+        InModuleScope ExLic.Deploy {
+            $provided = [ordered]@{ namePrefix = 'BAD'; location = 'westeurope'; 'firstSetup.batchSize' = 0 }
+            $script:bridge.Replies.Add(@{ values = @{ namePrefix = 'good'; 'firstSetup.batchSize' = '' } })
+            Read-ExLicSetupValues -Problems (Test-ExLicSetupAnswers $provided) -Provided $provided -Context @{}
+            (& $script:next).names | Should -Be 'namePrefix', 'firstSetup.batchSize'
+            @($provided.Keys) | Should -Be 'namePrefix', 'location'
+            $provided.namePrefix | Should -Be 'good'
+        }
+    }
+
+    It 'needs an approval, shows the members to license, and can preview or go back' {
+        InModuleScope ExLic.Deploy {
+            $answers = @{ groupMembersToLicense = 4; managedGroupName = 'g' }
+            $provided = @{}
+            $script:previews = 0
+            $script:bridge.Replies.Add(@{ choice = 'preview' })
+            $script:bridge.Replies.Add(@{ choice = 'back' })
+            Approve-ExLicDeployment $answers $provided { $script:previews++ } | Should -Be 'back'
+            $script:previews | Should -Be 1
+            (& $script:next).members | Should -Be 4
+            $provided.Count | Should -Be 0
+            $script:bridge.Replies.Add(@{ choice = 'install' })
+            Approve-ExLicDeployment $answers $provided { } | Should -Be 'install'
+            $provided.acceptPermissions | Should -BeTrue
+            Approve-ExLicDeployment $answers $provided { } | Should -Be 'install' -Because 'a retry does not ask again'
+        }
+    }
+
+    It 'does not skip the member warning when only the permissions are approved' {
+        InModuleScope ExLic.Deploy {
+            $script:bridge.Replies.Add(@{ choice = 'cancel' })
+            Approve-ExLicDeployment @{ groupMembersToLicense = 4; managedGroupName = 'g' } @{ acceptPermissions = $true } { } | Should -Be 'cancel'
+        }
+    }
+
+    It 'stops at the next request, is not taken for a failed permission, and still cleans up' {
+        InModuleScope ExLic.Deploy {
+            Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 200; Content = '' } }
+            Mock Publish-ExLicRunbook { }
+            $script:bridge.Stop = $true
+            { Invoke-ExLicArm -Path '/x' } | Should -Throw 'Stopped.*'
+            { Confirm-ExLicBroadPermission -Name 'allowBroadGroupPermission' -What 'Scoped role failed.' } | Should -Throw 'Cancelled.'
+            { Invoke-ExLicWithSetupRunbook -AutomationId '/a' -Action { Invoke-ExLicArm -Path '/x' } } | Should -Throw 'Stopped.*'
+            Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' }
+        }
+    }
+
+    It 'offers a device code when sign-in fails, and the browser when the Windows window is missing' {
+        InModuleScope ExLic.Deploy {
+            Mock Disable-ExLicWam { }
+            $script:used = @()
+            $script:bridge.Replies.Add(@{ choice = 'deviceCode' })
+            Invoke-ExLicSignIn 'Azure' {
+                param($Device)
+                $script:used += $Device
+                if ($script:used.Count -eq 1) { throw 'A window handle must be configured.' }
+                if ($script:used.Count -eq 2) { throw 'AADSTS50058' }
+            }
+            $script:used | Should -Be $false, $false, $true
+            Should -Invoke Disable-ExLicWam -Times 1 -Exactly
+        }
+    }
+
+    It 'announces every deployment step that the window lists' {
+        $source = Get-Content (Join-Path $PSScriptRoot '../scripts/ExLic.Deploy.psm1') -Raw
+        $position = -1
+        foreach ($step in Get-ExLicDeploymentSteps) {
+            $index = $source.IndexOf("Write-ExLicLog '$step' Step")
+            $index | Should -BeGreaterThan $position -Because $step
+            $position = $index
+        }
+    }
+}

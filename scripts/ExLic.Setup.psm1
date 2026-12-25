@@ -301,6 +301,48 @@ function ConvertTo-ExLicConfigText {
     $config | ConvertTo-Json -Depth 5
 }
 
-Export-ModuleMember -Function Get-ExLicSetupSchema, Get-ExLicSetupField, Test-ExLicEmpty, ConvertTo-ExLicList, ConvertTo-ExLicIanaTimeZone,
+#region Front end choice and bridge to the setup window
+
+function Select-ExLicFrontEnd {
+    <# Window by default. Returns the reason only when it is worth telling the person. #>
+    param([switch]$Force, [switch]$Console, $ConfigConsole, [bool]$Desktop)
+    if ($Force -or $Console -or $ConfigConsole -eq $true) { return @{ window = $false; reason = '' } }
+    if (-not $Desktop) { return @{ window = $false; reason = 'No desktop is available, so setup continues in the console.' } }
+    @{ window = $true; reason = '' }
+}
+
+function Test-ExLicDesktop {
+    if (-not $IsWindows -or -not [Environment]::UserInteractive -or $env:SSH_CONNECTION -or $Host.Name -eq 'ServerRemoteHost') { return $false }
+    # Missing on Server Core.
+    try { Add-Type -AssemblyName PresentationFramework -ErrorAction Stop; $true } catch { $false }
+}
+
+function New-ExLicBridge {
+    <# Connects the deployment, which runs in the background, with the window: messages one way, replies the other. #>
+    [hashtable]::Synchronized(@{
+            Messages = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+            Replies  = [System.Collections.Concurrent.BlockingCollection[object]]::new()
+            Stop     = $false
+        })
+}
+
+function Send-ExLicMessage {
+    param($Bridge, [hashtable]$Message)
+    $Bridge.Messages.Enqueue($Message)
+}
+
+function Request-ExLicReply {
+    <# Waits for the person. Closing the window answers every question with "stop". #>
+    param($Bridge, [hashtable]$Message)
+    if ($Bridge.Stop) { throw 'Cancelled.' }
+    $Bridge.Messages.Enqueue($Message)
+    $reply = $Bridge.Replies.Take()
+    if ($reply.stop) { $Bridge.Stop = $true; throw 'Cancelled.' }
+    $reply
+}
+
+#endregion
+
+Export-ModuleMember -Function Select-ExLicFrontEnd, Test-ExLicDesktop, New-ExLicBridge, Send-ExLicMessage, Request-ExLicReply, Get-ExLicSetupSchema, Get-ExLicSetupField, Test-ExLicEmpty, ConvertTo-ExLicList, ConvertTo-ExLicIanaTimeZone,
     Test-ExLicSetupValue, Read-ExLicConfigFile, Merge-ExLicSetupAnswers, ConvertTo-ExLicSavedAnswers, Set-ExLicSetupDefaults,
     Test-ExLicSetupAnswers, ConvertTo-ExLicFirstSetupSettings, ConvertTo-ExLicConfigText

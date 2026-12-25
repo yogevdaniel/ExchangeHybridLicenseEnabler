@@ -153,3 +153,37 @@ Describe 'N2: defaults' {
         $saved.location | Should -Be 'westeurope'
     }
 }
+
+Describe 'N3: choice of front end' {
+    It 'opens the window by default, and the console when asked or when no desktop is available' {
+        (Select-ExLicFrontEnd -Desktop $true).window | Should -BeTrue
+        (Select-ExLicFrontEnd -Desktop $true -ConfigConsole $false).window | Should -BeTrue
+        (Select-ExLicFrontEnd -Desktop $true -Console).window | Should -BeFalse
+        (Select-ExLicFrontEnd -Desktop $true -Force).window | Should -BeFalse
+        (Select-ExLicFrontEnd -Desktop $true -ConfigConsole $true).window | Should -BeFalse
+        $none = Select-ExLicFrontEnd -Desktop $false
+        $none.window | Should -BeFalse
+        $none.reason | Should -Not -BeNullOrEmpty
+    }
+
+    It 'keeps the entry script readable by Windows PowerShell 5.1' {
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Root 'Deploy-ExLicEnabler.ps1'), [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        Get-Content (Join-Path $script:Root 'Deploy-ExLicEnabler.ps1') -Raw | Should -Not -Match '\?\?|\?\.|&&|\|\|'
+    }
+
+    It 'stops every question once the window is closing' {
+        $bridge = New-ExLicBridge
+        $bridge.Replies.Add(@{ stop = $true })
+        { Request-ExLicReply $bridge @{ type = 'confirm' } } | Should -Throw 'Cancelled.'
+        { Request-ExLicReply $bridge @{ type = 'confirm' } } | Should -Throw 'Cancelled.'
+        $bridge.Messages.Count | Should -Be 1
+    }
+}
+
+Describe 'D6: release script' {
+    It 'refuses a version other than the one in package.json' {
+        { & (Join-Path $script:Root 'scripts/New-ExLicRelease.ps1') -Version 0.0.1 -SkipChecks } | Should -Throw '*package.json*'
+    }
+}

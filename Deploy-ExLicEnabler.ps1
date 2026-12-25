@@ -28,4 +28,17 @@ Import-Module (Join-Path $PSScriptRoot 'scripts\ExLic.Deploy.psm1') -Force -Disa
 $options = @{} + $PSBoundParameters
 $options['WhatIf'] = $isWhatIf
 $options['Root'] = $PSScriptRoot
+
+Import-Module (Join-Path $PSScriptRoot 'scripts\ExLic.Setup.psm1') -DisableNameChecking
+$configPath = if ($ConfigFile) { $ConfigFile } else { Join-Path $PSScriptRoot 'ExLic.config.json' }
+# A broken file is reported by setup itself, where it can be fixed and read again.
+$configConsole = try { (Read-ExLicConfigFile $configPath).values['console'] } catch { $null }
+$frontEnd = Select-ExLicFrontEnd -Force:$Force -Console:$Console -ConfigConsole $configConsole -Desktop (Test-ExLicDesktop)
+if ($frontEnd.reason) { Write-Host $frontEnd.reason }
+if ($frontEnd.window) {
+    Import-Module (Join-Path $PSScriptRoot 'scripts\ExLic.Window.psm1') -DisableNameChecking
+    $outcome = Show-ExLicSetupWindow -Options $options
+    if ($outcome -ne 'unavailable') { exit $(if ($outcome -eq 'done') { 0 } else { 1 }) }
+    Write-Host 'The setup window could not be opened, so setup continues in the console.'
+}
 Invoke-ExLicDeployment -Options $options

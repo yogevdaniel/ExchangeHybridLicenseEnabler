@@ -53,7 +53,14 @@ try {
     Import-Module ExchangeOnlineManagement
     if ($AuthAppId) { Connect-ExchangeOnline -AppId $AuthAppId -CertificateThumbprint $CertificateThumbprint -Organization $Organization -ShowBanner:$false }
     elseif ($Device) { Connect-ExchangeOnline -Device -ShowBanner:$false }
-    else { Connect-ExchangeOnline -ShowBanner:$false }
+    else {
+        try { Connect-ExchangeOnline -ShowBanner:$false }
+        catch {
+            if ($_.Exception.Message -notmatch 'window handle|\bWAM\b|broker') { throw }
+            Write-Output 'The Windows sign-in window is not available; using the browser.'
+            Connect-ExchangeOnline -ShowBanner:$false -DisableWAM
+        }
+    }
     $stage = 'rbac'
 
     $group = "ExLic-$Prefix-engine"
