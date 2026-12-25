@@ -58,7 +58,7 @@ stateDiagram-v2
 ## Remediation steps
 
 `Evidence` → `RemoveFromGroup` → `VerifyNoOtherPlan` → `Delicensing` → `WaitForMailUser` → `ClearPreviousInfo` → `Verify`.
-Each step is idempotent and saved before the next one. Safety checks (migration, baseline, hold, content) are repeated before destructive steps, and on every run while the mailbox is still live during license removal. Approval never overrides a hold or migration. The previous mailbox is cleared only when no other soft-deleted mailbox exists, because clearing purges them all.
+Each step is idempotent and saved before the next one. Safety checks (migration, baseline, hold, content, a second Exchange license source) are repeated before destructive steps, and on every run while the mailbox is still live during license removal. A duplicate whose Exchange plan also comes from a direct assignment or another group goes to review before anything changes, and cannot be approved until that source is removed. Approval never overrides a hold or migration. The previous mailbox is cleared only when no other soft-deleted mailbox exists, because clearing purges them all.
 
 An approval covers only what the Admin reviewed: if the mailbox GUID changed or it holds more user items, the deletion is refused and the user returns to review with new evidence. An approval expires if the deletion has not started within 24 hours. It is cleared when the cleanup ends, so a user added again is monitored like any other.
 

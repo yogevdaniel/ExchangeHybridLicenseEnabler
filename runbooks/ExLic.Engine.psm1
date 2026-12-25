@@ -1076,7 +1076,9 @@ function Update-ExLicMember {
             }
             $record.detectedGuid = $guid
             $record.classification = $result.classification
-            if ($result.classification -eq 'Duplicate') {
+            $other = Get-ExLicOtherSourceReason -Sources $facts.sources -Settings $Settings
+            if ($other) { $record.reasons += $other }
+            if ($result.classification -eq 'Duplicate' -and -not $other) {
                 if ($Settings.mode -eq 'ApprovalRequired') {
                     $record.state = 'NeedsReview'; $record.reasons += New-ExLicReason ApprovalRequired
                 } else {
@@ -1127,6 +1129,13 @@ function Set-ExLicNeedsReview {
     Write-ExLicAudit -Action 'RemediationStopped' -Target $Record -Result 'Skipped' -Before $before -After @{ state = 'NeedsReview' } -Details $Reason.message
 }
 
+function Get-ExLicOtherSourceReason {
+    <# With a second Exchange plan the mailbox would survive the group removal, so nothing is changed. #>
+    param([object[]]$Sources, $Settings)
+    $other = @($Sources | Where-Object { $_ -and $_.groupId -ne $Settings.groupId })
+    if ($other.Count) { New-ExLicReason OtherExchangeSource @(($other | ForEach-Object { Format-ExLicSource $_ }) -join ', ') }
+}
+
 function Test-ExLicRemediationSafety {
     <# Re-checked immediately before every destructive step. Approval never overrides a hold or a migration. #>
     param($Facts, $Record, $Settings)
@@ -1142,6 +1151,8 @@ function Test-ExLicRemediationSafety {
     if ($result.classification -eq 'Migrated') { return $result.reasons[0] }
     $hold = @($result.reasons | Where-Object { $_.code -eq 'Hold' })
     if ($hold.Count) { return $hold[0] }
+    $other = Get-ExLicOtherSourceReason -Sources $Facts.sources -Settings $Settings
+    if ($other) { return $other }
     if (-not $Record.approvedBy) {
         if ($result.classification -ne 'Duplicate') { return $result.reasons[0] }
         return $null
@@ -1202,11 +1213,8 @@ function Invoke-ExLicRemediationStep {
             $user = Get-ExLicDirectoryUser -Id $Record.id
             if (-not $user) { Set-ExLicNeedsReview $Record (New-ExLicReason NotFound); return $false }
             $sources = @(Get-ExLicExchangeSources -User $user -Skus (Get-ExLicSkus))
-            $other = @($sources | Where-Object { $_.groupId -ne $Settings.groupId })
-            if ($other.Count) {
-                Set-ExLicNeedsReview $Record (New-ExLicReason OtherExchangeSource @(($other | ForEach-Object { Format-ExLicSource $_ }) -join ', '))
-                return $false
-            }
+            $other = Get-ExLicOtherSourceReason -Sources $sources -Settings $Settings
+            if ($other) { Set-ExLicNeedsReview $Record $other; return $false }
             if ($sources.Count) { return $false }
             $Record.remediationStep = 'Delicensing'
             Save-ExLicUserState $Record

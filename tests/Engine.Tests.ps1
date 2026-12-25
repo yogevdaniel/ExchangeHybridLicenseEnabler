@@ -729,6 +729,37 @@ Describe 'Engine scenarios' {
         $s.approvedBy | Should -BeNullOrEmpty
     }
 
+    It 'E13: another license source is found before the user is removed from the group' {
+        $null = New-FakeUser -Id 'two'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('two') } | Out-Null
+        Invoke-Run AddBatch
+        $global:F.Users.two.user.licenseAssignmentStates = @([pscustomobject]@{ skuId = $global:F.SkuK; assignedByGroup = $null; disabledPlans = @(); state = 'Active' })
+        Set-FakeDuplicate 'two'
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Invoke-Run
+        $s = Get-FakeState 'two'
+        $s.state | Should -Be 'NeedsReview'
+        $s.reasons.code | Should -Contain 'OtherExchangeSource'
+        $global:F.Removed | Should -BeNullOrEmpty
+        (InModuleScope ExLic.Engine { Get-ExLicStatus }).deletions | Should -BeNullOrEmpty
+    }
+
+    It 'E13: an approval is refused while another license source remains' {
+        $null = New-FakeUser -Id 'two'
+        Add-FakeRequest -Type Queue -Payload @{ ids = @('two') } | Out-Null
+        Invoke-Run AddBatch
+        Set-FakeDuplicate 'two'
+        $global:F.Users.two.content = @{ hasUserContent = $true; userItems = 2; totalItems = 5; totalSize = '1 MB'; folders = @() }
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Invoke-Run
+        $global:F.Users.two.user.licenseAssignmentStates = @([pscustomobject]@{ skuId = $global:F.SkuK; assignedByGroup = $null; disabledPlans = @(); state = 'Active' })
+        $req = Add-FakeRequest -Type Approve -Payload (New-Approval 'two')
+        Invoke-Run
+        (Get-FakeResult $req).status | Should -Be 'Failed'
+        (Get-FakeResult $req).result.error | Should -Match 'KIOSK'
+        $global:F.Removed | Should -BeNullOrEmpty
+    }
+
     It 'respects batch size and the daily maximum' {
         Set-FakeSettings @{ batchSize = 2; maxPerDay = 3 }
         $ids = 'a', 'b', 'c', 'd', 'e'
