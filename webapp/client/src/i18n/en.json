@@ -16,6 +16,7 @@
     "reports": "Reports",
     "settings": "Settings",
     "setup": "First Setup",
+    "guide": "Guide",
     "toggle": "Toggle navigation",
     "close": "Close navigation"
   },
@@ -619,5 +620,311 @@
     "nextUsers": "Next: choose users",
     "on": "On",
     "off": "Off"
+  },
+  "guide": {
+    "title": "Guide",
+    "subtitle": "What this app does, and what every setting changes",
+    "search": "Search the guide",
+    "contents": "Contents",
+    "noMatch": "Nothing in the guide matches \"{text}\".",
+    "about": "More about: {name}",
+    "open": "Open in the guide",
+    "default": "Default",
+    "range": "Allowed",
+    "rangeText": "{min} to {max}",
+    "current": "Now",
+    "higher": "If you raise it",
+    "lower": "If you lower it",
+    "advice": "Recommended",
+    "example": "Example",
+    "setAtDeployment": "Chosen during setup",
+    "browserTimeZone": "Your browser's time zone, suggested in First Setup",
+    "sections": {
+      "overview": "In one minute",
+      "flow": "How it works",
+      "never": "What the app never does",
+      "start": "First steps",
+      "settings": "Settings, one by one",
+      "pages": "Pages",
+      "roles": "Roles",
+      "states": "User states",
+      "problems": "Alerts and common questions",
+      "reasons": "Reasons and suggested fixes",
+      "glossary": "Glossary"
+    },
+    "settingsIntro": "Only Admins can change settings. Changes apply from the next engine run.",
+    "overview": {
+      "problem": {
+        "title": "The problem",
+        "body": "In a hybrid organization a person can still have their mailbox on the company's own servers. If Microsoft 365 does not know about that mailbox and the person gets an Exchange Online license, Microsoft 365 creates a second, empty mailbox in the cloud."
+      },
+      "harm": {
+        "title": "Why it matters",
+        "body": "With two mailboxes, some mail arrives in the cloud and some on-premises, so messages seem to disappear. Moving the real mailbox to the cloud later also fails."
+      },
+      "solution": {
+        "title": "What the app does",
+        "body": "It gives out licenses gradually, by adding people to one licensed group. It checks each person before adding them, keeps watching them afterwards, and if a second mailbox still appears it helps you remove it safely."
+      }
+    },
+    "flow": {
+      "queue": {
+        "title": "Queue",
+        "body": "An Operator chooses users. They wait in the queue; nothing has changed for them yet."
+      },
+      "preflight": {
+        "title": "Preflight",
+        "body": "Right before adding, the app checks that the person is safe to license. Anyone who is not is blocked, with the reason and a suggested fix."
+      },
+      "add": {
+        "title": "Add",
+        "body": "Users who pass join the licensed group and receive the license, in batches and by schedule."
+      },
+      "watch": {
+        "title": "Watch",
+        "body": "New users are checked on every engine run. After the observation window without a cloud mailbox they are Protected, and are still checked regularly."
+      },
+      "handle": {
+        "title": "Handle",
+        "body": "If a cloud mailbox appears, the app decides: moved on purpose (never touched), an empty duplicate (removed according to the mode), or unclear (an Admin decides)."
+      }
+    },
+    "never": {
+      "migrated": {
+        "title": "Delete a migrated mailbox",
+        "body": "A mailbox that was really moved to the cloud, or has a migration in progress, is never deleted, even if an Admin approves."
+      },
+      "hold": {
+        "title": "Bypass a legal hold",
+        "body": "A mailbox on litigation hold or another mailbox hold is never deleted. Organization-wide retention policies count too, unless an Admin turned that setting off."
+      },
+      "unseen": {
+        "title": "Delete something nobody reviewed",
+        "body": "An approval covers only the mailbox and content the Admin saw. If mail arrives later or the mailbox changes, the deletion stops and goes back to review. An approval expires after {approvalHours} hours."
+      },
+      "content": {
+        "title": "Automatically delete a mailbox with content",
+        "body": "Only empty duplicates can be removed automatically. A mailbox with content always waits for an Admin, who must type the person's address to approve."
+      },
+      "outside": {
+        "title": "Automatically delete for people added outside the app",
+        "body": "If someone is added to the group by hand, the app reports it and only an Admin can decide about their mailbox."
+      },
+      "failed": {
+        "title": "Guess when a check fails",
+        "body": "If Exchange cannot be read, nothing is deleted. The app tries again on the next run."
+      },
+      "mass": {
+        "title": "Delete many mailboxes at once",
+        "body": "Automatic deletions are limited to {deletionsPerRun} per run and {deletionsPerDay} in 24 hours, and stop completely when the circuit breaker trips."
+      }
+    },
+    "start": {
+      "choose": {
+        "title": "1. Choose users",
+        "body": "Open Rollout and find users by name, upload a CSV file, or take the members of a group. Start with a few people."
+      },
+      "check": {
+        "title": "2. Run preflight",
+        "body": "Fix the reasons shown for anyone who fails, usually a setting that is not synced from on-premises."
+      },
+      "queue": {
+        "title": "3. Queue the users who passed",
+        "body": "They are added on the next scheduled batch. An Operator can also start a batch from Run now."
+      },
+      "watch": {
+        "title": "4. Watch the dashboard",
+        "body": "Look for alerts after each batch. Increase the batch size once the first ones go well."
+      },
+      "review": {
+        "title": "5. Handle the review queue",
+        "body": "For each mailbox, an Admin checks the evidence and either approves the deletion or keeps the mailbox. Deletion cannot be undone."
+      }
+    },
+    "pages": {
+      "setup": "Confirms the settings once, before the app adds or deletes anything. Shown until it is completed.",
+      "dashboard": "Progress, alerts and engine status. An Admin resumes here after a pause.",
+      "users": "Every user the app knows, with state, reasons and history. Select users to recheck them, remove them from the queue or clear a block.",
+      "rollout": "Choose users, run preflight and add them to the queue.",
+      "review": "Cloud mailboxes that need a person to decide.",
+      "run": "Start an engine action now instead of waiting for the schedule.",
+      "activity": "Everything the app and its users did, with values before and after.",
+      "reports": "Progress over time, common block reasons and cleanup history, with CSV export.",
+      "settings": "How many users to add, when, and how to handle duplicates.",
+      "guide": "This page."
+    },
+    "roles": {
+      "Reader": "Can see everything and change nothing.",
+      "Operator": "Can also run preflight, queue users, remove them from the queue, recheck them, clear blocks and start engine actions.",
+      "Admin": "Can also complete First Setup, change settings, approve or refuse deletions and resume after a pause."
+    },
+    "states": {
+      "Queued": "Waiting for a batch. No license yet.",
+      "Blocked": "Did not pass preflight. Fix the reason and queue the user again.",
+      "Added": "In the licensed group and checked on every run.",
+      "Protected": "Finished the observation window without a duplicate. Still checked regularly.",
+      "Migrated": "The real mailbox was moved to the cloud. It is never deleted.",
+      "Duplicate": "An empty second mailbox was found and waits for cleanup, according to the mode.",
+      "Remediating": "The cleanup is running. Removing a license can take hours.",
+      "NeedsReview": "An Admin must decide in the review queue.",
+      "Remediated": "The duplicate was removed. The user is blocked from being added again until the cause is fixed and an Operator clears the block.",
+      "Kept": "An Admin chose to keep the cloud mailbox, so the app leaves it alone. The user can be sent back to review.",
+      "Removed": "No longer in the group or the queue. Can be queued again."
+    },
+    "settings": {
+      "mode": {
+        "what": "Decides what happens when an empty duplicate mailbox is found. Report only: it is reported and nothing is deleted unless an Admin approves. Approval required: it waits for an Admin. Automatic: it is deleted if it passes every safety check. In all three modes the app keeps adding users.",
+        "advice": "Start with Approval required. Move to Automatic only after you have reviewed several cases and agreed with all of them.",
+        "example": "A duplicate appears at night. Approval required: it waits for you in the morning. Automatic: it is already removed."
+      },
+      "scheduleEnabled": {
+        "what": "Turns the automatic daily batch on or off. When off, queued users wait until an Operator uses Run now. Checking and cleanup continue either way.",
+        "advice": "Keep it on. Turn it off before a holiday or a change freeze."
+      },
+      "days": {
+        "what": "The days on which a batch is added. There is one scheduled batch per day.",
+        "advice": "Working days when someone can respond to problems.",
+        "example": "Sunday to Wednesday leaves Thursday to handle what came up."
+      },
+      "time": {
+        "what": "The batch starts on the first engine run at or after this time.",
+        "advice": "Early in the working day, so there is time to notice problems.",
+        "example": "With 09:00 and an engine that runs every 30 minutes, the batch starts between 09:00 and 09:30."
+      },
+      "timeZone": {
+        "what": "The time zone used for the days, the time and the daily maximum.",
+        "advice": "Where the team that handles problems works."
+      },
+      "batchSize": {
+        "what": "The most users added in one batch. Because there is one scheduled batch per day, this is also the normal daily pace.",
+        "advice": "Start with 10 or fewer.",
+        "higher": "The rollout finishes sooner, but a wrong setting affects more people before anyone notices.",
+        "lower": "Safer and slower.",
+        "example": "200 users with a batch size of 10, five days a week, take about four weeks."
+      },
+      "maxPerDay": {
+        "what": "The limit for a whole day, including extra batches started with Run now. It matters only if you start batches by hand.",
+        "advice": "No more than your team can check in a day.",
+        "higher": "Allows more manual batches on the same day.",
+        "lower": "If it is lower than the batch size, it limits the scheduled batch too.",
+        "example": "Batch size 10 and maximum 50: the schedule adds 10, and Run now can add up to 40 more."
+      },
+      "observationHours": {
+        "what": "How long a new user is checked on every run before being marked Protected.",
+        "advice": "Keep 72 hours. Duplicates usually appear soon after licensing.",
+        "higher": "More certainty before Protected, and longer engine runs.",
+        "lower": "Users become Protected sooner. They are still checked, but less often."
+      },
+      "protectedIntervalHours": {
+        "what": "How often Protected and Migrated users are checked again.",
+        "advice": "6 hours. Raise it if engine runs become long in a large organization.",
+        "higher": "Shorter engine runs, but a late problem is found later.",
+        "lower": "Late problems are found sooner, with longer runs."
+      },
+      "circuitBreakerThreshold": {
+        "what": "An emergency stop. When more than this number of new cloud mailboxes appears within {breakerWindowHours} hours, additions and automatic deletions pause until an Admin resumes. Deletions that an Admin already approved continue.",
+        "advice": "Keep it low. Several duplicates at once usually mean one common cause, such as a sync problem.",
+        "higher": "More duplicates can appear before everything stops.",
+        "lower": "Stops earlier. 0 stops at the first one.",
+        "example": "With 3, the fourth new cloud mailbox within the window stops the rollout."
+      },
+      "remediationTimeoutHours": {
+        "what": "How long one cleanup may take. After that it stops and goes to review.",
+        "advice": "48 hours. Microsoft 365 can take many hours to remove a license.",
+        "higher": "Fewer unnecessary reviews, but a stuck cleanup is noticed later.",
+        "lower": "Stuck cleanups are noticed sooner, but normal slow ones also reach review."
+      },
+      "treatOrgRetentionAsHold": {
+        "what": "When on, a mailbox covered by an organization-wide retention policy is never deleted. When off, only holds on the mailbox itself block deletion.",
+        "advice": "Keep it on. Turn it off only with the agreement of your compliance team.",
+        "example": "Your organization keeps all mail for 7 years. With this on, every duplicate needs another solution, because none can be deleted."
+      },
+      "theme": {
+        "what": "The colors shown to people who have not chosen their own theme.",
+        "advice": "System follows each person's device."
+      },
+      "language": {
+        "what": "The language shown to people who have not chosen their own.",
+        "advice": "The language most of your team uses."
+      },
+      "group": {
+        "what": "The Microsoft Entra group that carries the license. Joining the group gives a person the license.",
+        "advice": "Never add people to this group by hand: they skip preflight. To use another group, run setup again."
+      },
+      "sku": {
+        "what": "The license that members of the group receive.",
+        "advice": "Make sure there are enough free seats. When they run out, users stay in the queue and are tried again."
+      },
+      "monitorInterval": {
+        "what": "How often the engine runs by itself.",
+        "advice": "30 minutes. To change it, run setup again.",
+        "higher": "Fewer Automation minutes to pay for, and slower response.",
+        "lower": "Faster response, at a higher cost."
+      }
+    },
+    "problems": {
+      "paused": {
+        "title": "Additions are paused. What now?",
+        "body": "Too many new cloud mailboxes appeared. Open the affected users and look for a shared cause, usually a missing ExchangeGuid. Fix it, and then an Admin chooses Resume on the dashboard. In Automatic mode, resuming also allows the waiting duplicates to be deleted."
+      },
+      "notAdded": {
+        "title": "Why has a queued user not been added?",
+        "body": "The usual causes: today is not a scheduled day, today's batch already ran, the daily maximum was reached, no license is free, or additions are paused. The reason appears in the user's details."
+      },
+      "stuck": {
+        "title": "Why does a cleanup take so long?",
+        "body": "Microsoft 365 needs time to remove the license and disconnect the mailbox. The app continues by itself on every run."
+      },
+      "stale": {
+        "title": "The dashboard says the engine is not running",
+        "body": "Several runs were missed. Ask whoever manages Azure to check the runbook jobs in the Automation account."
+      },
+      "failedRun": {
+        "title": "The last run failed, or some users could not be processed",
+        "body": "Often temporary: the next run tries again. If it repeats, open the activity log and read the error."
+      },
+      "noEmail": {
+        "title": "Can I get alerts by email?",
+        "body": "Yes. Run setup again with an alert email address."
+      }
+    },
+    "glossary": {
+      "hybrid": {
+        "title": "Hybrid",
+        "body": "An organization that uses both its own Exchange servers and Microsoft 365."
+      },
+      "mailUser": {
+        "title": "MailUser",
+        "body": "How Microsoft 365 represents a person whose mailbox is somewhere else. This is the correct type before migration."
+      },
+      "exchangeGuid": {
+        "title": "ExchangeGuid",
+        "body": "The unique ID of a mailbox. When Microsoft 365 knows the ID of the on-premises mailbox, it does not create a second one."
+      },
+      "baseline": {
+        "title": "Baseline",
+        "body": "The ExchangeGuid recorded before the user was added. If a cloud mailbox has the same ID, it is the real mailbox."
+      },
+      "hold": {
+        "title": "Hold",
+        "body": "A legal or compliance rule that forbids deleting mail."
+      },
+      "softDeleted": {
+        "title": "Soft-deleted mailbox",
+        "body": "A deleted mailbox that Microsoft 365 still keeps for a while and can restore."
+      },
+      "sku": {
+        "title": "License (SKU)",
+        "body": "The product people receive, such as Microsoft 365 E5. A seat is one license for one person."
+      },
+      "engine": {
+        "title": "Engine",
+        "body": "The background job in Azure that does the work. The website shows results and sends it requests, so actions can take a few minutes."
+      },
+      "breaker": {
+        "title": "Circuit breaker",
+        "body": "The automatic stop when too many new cloud mailboxes appear."
+      }
+    }
   }
 }

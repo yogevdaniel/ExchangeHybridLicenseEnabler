@@ -4,6 +4,7 @@ import { Checkbox, Field, Input, Radio, RadioGroup, Select, Switch } from '@flue
 import { EDITABLE_KEYS, RANGES, validateSettings, type NumericKey } from '../../../shared/settings.ts';
 import type { Settings } from '../../../shared/types.ts';
 import { useI18n } from '../prefs.tsx';
+import { FieldHint } from './SettingGuide.tsx';
 
 type Draft = Omit<Settings, NumericKey> & Record<NumericKey, string>;
 
@@ -40,7 +41,7 @@ export type SettingsForm = ReturnType<typeof useSettingsDraft>;
 export function ModeFields({ form }: { form: SettingsForm }) {
   const { t } = useI18n();
   return (
-    <Field label={t('settings.mode')} hint={t('fieldHelp.mode')}>
+    <Field label={t('settings.mode')} hint={<FieldHint name="mode" />}>
       <RadioGroup value={form.draft.mode} disabled={form.readOnly} onChange={(_, d) => form.set('mode', d.value as Settings['mode'])}>
         {(['Auto', 'ApprovalRequired', 'ReportOnly'] as const).map((mode) => (
           <Radio key={mode} value={mode} label={{ children: <><strong>{t(`modes.${mode}`)}</strong><br /><span className="muted small">{t(`modeHelp.${mode}`)}</span></> }} />
@@ -56,13 +57,13 @@ export function ScheduleFields({ form }: { form: SettingsForm }) {
   const days = draft.addSchedule.days;
   return (
     <div className="stack">
-      <Field hint={t('fieldHelp.scheduleEnabled')}>
+      <Field hint={<FieldHint name="scheduleEnabled" />}>
         <Switch label={t('settings.scheduleEnabled')} checked={draft.addSchedule.enabled} disabled={readOnly}
           onChange={(_, d) => setSchedule({ enabled: d.checked })} />
       </Field>
       <fieldset aria-describedby={invalid.has('addSchedule.days') ? 'days-error' : 'days-help'}>
         <legend>{t('settings.days')}</legend>
-        <p id="days-help" className="small muted">{t('fieldHelp.days')}</p>
+        <p id="days-help" className="small muted"><FieldHint name="days" /></p>
         <div className="days">
           {[0, 1, 2, 3, 4, 5, 6].map((day) => (
             <Checkbox key={day} label={weekday(day)} disabled={readOnly} checked={days.includes(day)}
@@ -72,11 +73,11 @@ export function ScheduleFields({ form }: { form: SettingsForm }) {
         {invalid.has('addSchedule.days') && <p id="days-error" role="alert" className="small" style={{ color: 'var(--chart-4)' }}>{t('settings.selectDay')}</p>}
       </fieldset>
       <div className="form-grid">
-        <Field label={t('settings.time')} hint={t('fieldHelp.time')} validationState={invalid.has('addSchedule.time') ? 'error' : 'none'}
+        <Field label={t('settings.time')} hint={<FieldHint name="time" />} validationState={invalid.has('addSchedule.time') ? 'error' : 'none'}
           validationMessage={invalid.has('addSchedule.time') ? t('settings.invalidTime') : undefined}>
           <Input type="time" value={draft.addSchedule.time} readOnly={readOnly} onChange={(_, d) => setSchedule({ time: d.value })} />
         </Field>
-        <Field label={t('settings.timeZone')} hint={t('fieldHelp.timeZone')} validationState={invalid.has('addSchedule.timeZone') ? 'error' : 'none'}
+        <Field label={t('settings.timeZone')} hint={<FieldHint name="timeZone" />} validationState={invalid.has('addSchedule.timeZone') ? 'error' : 'none'}
           validationMessage={invalid.has('addSchedule.timeZone') ? t('settings.invalidTimeZone') : undefined}>
           <Select value={draft.addSchedule.timeZone} disabled={readOnly} onChange={(_, d) => setSchedule({ timeZone: d.value })}>
             {timeZones.map((z) => <option key={z} value={z}>{z}</option>)}
@@ -92,7 +93,7 @@ function NumberField({ form, name }: { form: SettingsForm; name: NumericKey }) {
   const [min, max] = RANGES[name];
   const invalid = form.invalid.has(name);
   return (
-    <Field label={t(`settings.${name}`)} hint={t(`fieldHelp.${name}`)}
+    <Field label={t(`settings.${name}`)} hint={<FieldHint name={name} />}
       validationState={invalid ? 'error' : 'none'}
       validationMessage={invalid ? t('settings.range', { min: number(min), max: number(max) }) : undefined}>
       <Input type="number" inputMode="numeric" min={min} max={max} step={1} value={form.draft[name]} readOnly={form.readOnly}
@@ -120,7 +121,7 @@ export function MonitoringFields({ form }: { form: SettingsForm }) {
         <NumberField form={form} name="circuitBreakerThreshold" />
         <NumberField form={form} name="remediationTimeoutHours" />
       </div>
-      <Field style={{ marginTop: 12 }} hint={t('fieldHelp.treatOrgRetentionAsHold')}>
+      <Field style={{ marginTop: 12 }} hint={<FieldHint name="treatOrgRetentionAsHold" />}>
         <Switch label={t('settings.treatOrgRetentionAsHold')} checked={form.draft.treatOrgRetentionAsHold} disabled={form.readOnly}
           onChange={(_, d) => form.set('treatOrgRetentionAsHold', d.checked)} />
       </Field>
@@ -132,14 +133,14 @@ export function AppearanceFields({ form }: { form: SettingsForm }) {
   const { t } = useI18n();
   return (
     <div className="form-grid">
-      <Field label={t('settings.theme')} hint={t('fieldHelp.theme')}>
+      <Field label={t('settings.theme')} hint={<FieldHint name="theme" />}>
         <Select value={form.draft.theme} disabled={form.readOnly} onChange={(_, d) => form.set('theme', d.value as Settings['theme'])}>
           <option value="system">{t('header.themeSystem')}</option>
           <option value="light">{t('header.themeLight')}</option>
           <option value="dark">{t('header.themeDark')}</option>
         </Select>
       </Field>
-      <Field label={t('settings.language')} hint={t('fieldHelp.language')}>
+      <Field label={t('settings.language')} hint={<FieldHint name="language" />}>
         <Select value={form.draft.language} disabled={form.readOnly} onChange={(_, d) => form.set('language', d.value as Settings['language'])}>
           <option value="en">English</option>
           <option value="he">עברית</option>

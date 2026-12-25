@@ -4,7 +4,7 @@ import {
   MenuList, MenuPopover, MenuTrigger, OverlayDrawer, Tooltip,
 } from '@fluentui/react-components';
 import {
-  ClipboardTaskListLtr20Regular, DataPie20Regular, DataTrending20Regular, Dismiss20Regular, History20Regular,
+  BookQuestionMark20Regular, ClipboardTaskListLtr20Regular, DataPie20Regular, DataTrending20Regular, Dismiss20Regular, History20Regular,
   LocalLanguage20Regular, Mail20Filled, Navigation20Regular, People20Regular, Play20Regular, RocketRegular,
   Settings20Regular, SignOut20Regular, WeatherMoon20Regular, WeatherSunny20Regular, Wrench20Regular,
 } from '@fluentui/react-icons';
@@ -13,7 +13,7 @@ import { useApp, useCan } from '../api.ts';
 import { useI18n, useMediaQuery, usePrefs } from '../prefs.tsx';
 import { RouterLink, useLocation } from '../router.tsx';
 
-export const NAV: { path: string; key: string; icon: ReactNode; role?: Role; setup?: boolean }[] = [
+export const NAV: { path: string; key: string; icon: ReactNode; role?: Role; setup?: boolean; always?: boolean }[] = [
   { path: '/setup', key: 'setup', icon: <Wrench20Regular />, role: 'Admin', setup: true },
   { path: '/', key: 'dashboard', icon: <DataPie20Regular /> },
   { path: '/users', key: 'users', icon: <People20Regular /> },
@@ -23,6 +23,7 @@ export const NAV: { path: string; key: string; icon: ReactNode; role?: Role; set
   { path: '/activity', key: 'activity', icon: <History20Regular /> },
   { path: '/reports', key: 'reports', icon: <DataTrending20Regular /> },
   { path: '/settings', key: 'settings', icon: <Settings20Regular /> },
+  { path: '/guide', key: 'guide', icon: <BookQuestionMark20Regular />, always: true },
 ];
 
 const COLLAPSE_KEY = 'exlic.nav';
@@ -34,7 +35,7 @@ function NavList({ collapsed, onNavigate }: { collapsed?: boolean; onNavigate?: 
   const { me } = useApp();
   return (
     <ul className="nav-list">
-      {NAV.filter((n) => (!n.role || can(n.role)) && !!n.setup === !me.setupCompleted).map((item) => {
+      {NAV.filter((n) => (!n.role || can(n.role)) && (n.always || !!n.setup === !me.setupCompleted)).map((item) => {
         const current = item.path === '/' ? path === '/' : path.startsWith(item.path);
         const link = (
           <RouterLink to={item.path} aria-current={current ? 'page' : undefined} onClick={onNavigate}>
@@ -110,7 +111,7 @@ function HeaderMenus() {
 export function Layout({ children }: { children: ReactNode }) {
   const { t } = useI18n();
   const mobile = useMediaQuery('(max-width: 768px)');
-  const { path } = useLocation();
+  const { path, hash } = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSE_KEY) === 'collapsed');
   const main = useRef<HTMLElement>(null);
@@ -122,10 +123,11 @@ export function Layout({ children }: { children: ReactNode }) {
     document.title = `${page ? t(`nav.${page.key}`) : t('app.name')} · ${t('app.shortName')}`;
   }, [page, t]);
 
-  // Move focus to the new page for keyboard and screen reader users.
+  // Move focus to the new page for keyboard and screen reader users. A page opened at an anchor focuses it itself.
   useEffect(() => {
     if (previousSection.current !== section) {
       previousSection.current = section;
+      if (hash) return;
       main.current?.focus();
       window.scrollTo(0, 0);
     }

@@ -16,6 +16,7 @@ const Run = lazy(() => import('./pages/Run.tsx'));
 const Activity = lazy(() => import('./pages/Activity.tsx'));
 const Reports = lazy(() => import('./pages/Reports.tsx'));
 const SettingsPage = lazy(() => import('./pages/Settings.tsx'));
+const Guide = lazy(() => import('./pages/Guide.tsx'));
 const Setup = lazy(() => import('./pages/Setup.tsx'));
 
 function Page() {
@@ -39,6 +40,7 @@ function Page() {
     case 'activity': return <Activity />;
     case 'reports': return <Reports />;
     case 'settings': return <SettingsPage />;
+    case 'guide': return <Guide />;
     default:
       return <EmptyState title={t('errors.notFound')} action={<RouterLink to="/">{t('nav.dashboard')}</RouterLink>} />;
   }

@@ -32,6 +32,9 @@ export const RANGES = {
   remediationTimeoutHours: [1, 720],
 } as const;
 
+/** Fixed limits of the engine, shown in the guide. A test compares them with the engine. */
+export const ENGINE_LIMITS = { breakerWindowHours: 24, deletionsPerRun: 5, deletionsPerDay: 20, approvalHours: 24 } as const;
+
 export type NumericKey = keyof typeof RANGES;
 
 export const EDITABLE_KEYS = [

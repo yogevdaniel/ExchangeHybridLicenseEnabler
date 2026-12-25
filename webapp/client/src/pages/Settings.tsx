@@ -7,6 +7,7 @@ import { ErrorState, LoadingBlock, Ltr, PageHeader, Section } from '../component
 import {
   AppearanceFields, BatchFields, editable, ModeFields, MonitoringFields, ScheduleFields, useSettingsDraft,
 } from '../components/SettingsFields.tsx';
+import { GuideButton } from '../components/SettingGuide.tsx';
 import { useI18n } from '../prefs.tsx';
 import { useRequests } from '../requests.tsx';
 
@@ -70,11 +71,11 @@ function Form({ current }: { current: Settings }) {
 
       <Section title={t('settings.deployment')}>
         <dl className="facts">
-          <dt>{t('settings.group')}</dt>
+          <dt>{t('settings.group')} <GuideButton name="group" /></dt>
           <dd><bdi>{current.groupName || t('common.notAvailable')}</bdi> <Ltr className="mono muted">{current.groupId}</Ltr></dd>
-          <dt>{t('settings.sku')}</dt>
+          <dt>{t('settings.sku')} <GuideButton name="sku" /></dt>
           <dd><Ltr>{current.skuPartNumber || t('common.notAvailable')}</Ltr></dd>
-          <dt>{t('settings.monitorInterval')}</dt><dd>{number(current.monitorIntervalMinutes)}</dd>
+          <dt>{t('settings.monitorInterval')} <GuideButton name="monitorInterval" /></dt><dd>{number(current.monitorIntervalMinutes)}</dd>
         </dl>
       </Section>
 
