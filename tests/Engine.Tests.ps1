@@ -16,6 +16,7 @@ BeforeAll {
     function New-FakeUser {
         param([string]$Id, [string]$Guid = ([guid]::NewGuid().ToString()), [hashtable]$Mailbox, [object[]]$Licenses = @())
         $global:F.Users[$Id] = @{
+            onPremGuid = $Guid
             user     = [pscustomobject]@{ id = $Id; userPrincipalName = "$Id@contoso.test"; displayName = $Id; onPremisesSyncEnabled = $true; usageLocation = 'IL'; licenseAssignmentStates = $Licenses }
             mbx      = @{ recipientType = 'MailUser'; hasMailbox = $false; exchangeGuid = $Guid; previousType = 'None'; softDeleted = $false; softDeletedHolds = @(); softDeletedMailboxes = @(); litigationHold = $false; inPlaceHolds = @(); complianceTagHold = $false; delayHold = $false }
             content  = @{ hasUserContent = $false; userItems = 0; totalItems = 3; totalSize = '10 KB'; folders = @() }
@@ -31,11 +32,11 @@ BeforeAll {
         $m.hasMailbox = $true; $m.recipientType = 'UserMailbox'; $m.exchangeGuid = [guid]::NewGuid().ToString()
     }
 
-    # What Exchange does when the license removal completes.
+    # What Exchange does when the license removal completes: the object is a MailUser with the synced GUID again.
     function global:Disconnect-FakeMailbox {
         param([string]$Id)
         $m = $global:F.Users[$Id].mbx
-        if ($m.hasMailbox) { $m.hasMailbox = $false; $m.recipientType = 'MailUser'; $m.previousType = 'UserMailbox'; $m.softDeleted = $true }
+        if ($m.hasMailbox) { $m.hasMailbox = $false; $m.recipientType = 'MailUser'; $m.previousType = 'UserMailbox'; $m.softDeleted = $true; $m.exchangeGuid = $global:F.Users[$Id].onPremGuid }
     }
 
     function Add-FakeRequest {
@@ -439,6 +440,41 @@ Describe 'Engine scenarios' {
             (Get-FakeState 'dup').state | Should -Be 'NeedsReview'
         }
 
+        It 'E7: a failed mailbox read never changes the state of a user in review' {
+            Set-FakeDuplicate 'mail'
+            $global:F.Users.mail.content.hasUserContent = $true
+            Invoke-Run
+            Mock -ModuleName ExLic.Engine Get-ExLicMailboxState { throw 'throttled' }
+            Invoke-Run
+            (Get-FakeState 'mail').state | Should -Be 'NeedsReview'
+            @($global:F.Tables.Values).action | Should -Not -Contain 'MailboxNoLongerPresent'
+        }
+
+        It 'E7: a user that Exchange cannot find is never marked Protected' {
+            $global:F.Users.dup.user.userPrincipalName = 'gone@contoso.test'
+            Mock -ModuleName ExLic.Engine Get-ExLicMailboxState { [pscustomobject]@{ found = $false; hasMailbox = $false; recipientType = ''; exchangeGuid = ''; softDeletedMailboxes = @() } }
+            $global:F.Now = $global:F.Now.AddHours(73)
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'Added'
+        }
+
+        It 'E7: a MailUser with another GUID than the baseline is not Protected' {
+            $global:F.Users.dup.mbx.exchangeGuid = [guid]::NewGuid().ToString()
+            $global:F.Now = $global:F.Now.AddHours(73)
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'Added'
+        }
+
+        It 'E7: cleanup is not reported done until Exchange shows the MailUser again' {
+            Set-FakeDuplicate 'dup'
+            $global:F.FailClear = $true
+            Invoke-Run
+            $global:F.FailClear = $false
+            Mock -ModuleName ExLic.Engine Get-ExLicMailboxState { [pscustomobject]@{ found = $false; hasMailbox = $false; recipientType = ''; exchangeGuid = ''; previousType = ''; softDeletedMailboxes = @() } }
+            Invoke-Run
+            (Get-FakeState 'dup').state | Should -Be 'Remediating'
+        }
+
         It 'takes no action in <mode> mode' -ForEach @(@{ mode = 'ReportOnly'; state = 'Duplicate' }, @{ mode = 'ApprovalRequired'; state = 'NeedsReview' }) {
             Set-FakeSettings @{ mode = $mode }
             Set-FakeDuplicate 'dup'
@@ -559,6 +595,14 @@ Describe 'Decision functions' {
             param($m)
             Invoke-ExLicExo { throw $m } | Should -BeNullOrEmpty
             { Invoke-ExLicExo { throw 'The request was throttled.' } } | Should -Throw
+        }
+    }
+
+    It 'E7: a transport error is not treated as a missing object' {
+        InModuleScope ExLic.Engine {
+            { Invoke-ExLicExo { throw 'The remote server returned an error: (404) Not Found.' } } | Should -Throw
+            { Invoke-ExLicExo { throw 'The term was not found.' } } | Should -Throw
+            Invoke-ExLicExo { throw '|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|x' } | Should -BeNullOrEmpty
         }
     }
 

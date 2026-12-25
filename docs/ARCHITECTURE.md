@@ -68,7 +68,10 @@ An approval covers only what the Admin reviewed: if the mailbox GUID changed or 
 |-----------|--------|
 | GUID equals any baseline ever recorded for the user, or a migration user / move request exists | Migrated, never deleted |
 | New GUID, no migration, no hold, no visible items | Duplicate |
-| No baseline, added outside, hold, content, or a check failed | NeedsReview |
+| No baseline, added outside, hold, content, another previous mailbox, or a check failed | NeedsReview |
+| Exchange cannot be read, or cannot find the user | Unknown: nothing changes, the next run checks again |
+
+A user becomes `Protected`, and a cleanup is reported as done, only when Exchange positively returns a `MailUser` with the baseline GUID.
 
 Baselines are never discarded, including when a user leaves the group and returns. A member is marked `Removed` only after two consecutive engine runs no longer find it in the group.
 

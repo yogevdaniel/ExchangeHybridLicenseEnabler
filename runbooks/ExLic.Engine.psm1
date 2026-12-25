@@ -184,7 +184,8 @@ function Get-ExLicClassification {
     #>
     param($Facts, [string[]]$BaselineGuid, [bool]$AddedOutside, [bool]$TreatOrgRetentionAsHold = $true)
     $mbx = $Facts.mailbox
-    if (-not $mbx -or -not $mbx.hasMailbox) { return [pscustomobject]@{ classification = 'NoMailbox'; reasons = @() } }
+    if (-not $mbx -or $mbx.found -eq $false) { return [pscustomobject]@{ classification = 'Unknown'; reasons = @() } }
+    if (-not $mbx.hasMailbox) { return [pscustomobject]@{ classification = 'NoMailbox'; reasons = @() } }
     $known = @($BaselineGuid | Where-Object { Test-ExLicGuid $_ })
     if ($known -contains [string]$mbx.exchangeGuid) {
         return [pscustomobject]@{ classification = 'Migrated'; reasons = @((New-ExLicReason GuidMatchesBaseline)) }
@@ -206,6 +207,14 @@ function Get-ExLicClassification {
     elseif ($Facts.content.hasUserContent) { $reasons += New-ExLicReason UserContent @($Facts.content.userItems) }
     if ($reasons.Count) { return [pscustomobject]@{ classification = 'Uncertain'; reasons = $reasons } }
     [pscustomobject]@{ classification = 'Duplicate'; reasons = @((New-ExLicReason Duplicate)) }
+}
+
+function Test-ExLicExpectedMailUser {
+    <# A positive identification: a MailUser carrying the on-premises GUID recorded when the user was added. #>
+    param($Mailbox, $Record)
+    if ($Mailbox.found -eq $false -or $Mailbox.recipientType -ne 'MailUser') { return $false }
+    if (-not (Test-ExLicGuid $Record.baselineExchangeGuid)) { return (Test-ExLicGuid $Mailbox.exchangeGuid) }
+    [string]$Mailbox.exchangeGuid -eq [string]$Record.baselineExchangeGuid
 }
 
 function Get-ExLicOtherMailboxes {
@@ -600,11 +609,12 @@ function Connect-ExLicExchange {
 }
 
 function Invoke-ExLicExo {
-    <# Runs an Exchange cmdlet and returns $null when the object does not exist; other errors propagate. #>
+    <# Runs an Exchange cmdlet and returns $null only when Exchange says the object does not exist; other errors propagate. #>
     param([scriptblock]$Command)
     try { & $Command }
     catch {
-        if ($_.Exception.Message -match "couldn't be found|couldn't find|isn't found|not found|No such request exists|ManagementObjectNotFoundException|RecipientNotFound|couldn't be performed because object") { $null }
+        $text = "$($_.Exception.Message) $($_.FullyQualifiedErrorId)"
+        if ($text -match "ManagementObjectNotFoundException|couldn't be performed because object '[^']*' couldn't be found|No such request exists in the specified index|Couldn't find a move request") { $null }
         else { throw }
     }
 }
@@ -894,12 +904,17 @@ function Invoke-ExLicMonitor {
         Update-ExLicLock
 
         $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
-        $record.lastCheckedUtc = (Get-ExLicNow).ToString('o')
-        if ($facts.mailbox) {
-            $record.recipientType = [string]$facts.mailbox.recipientType
-            $record.exchangeGuid = [string]$facts.mailbox.exchangeGuid
-            if (-not $facts.mailbox.hasMailbox -and $facts.mailbox.recipientType -eq 'MailUser') { Add-ExLicKnownGuid $record $facts.mailbox.exchangeGuid }
+        if (-not $facts.mailbox.found) {
+            # Unknown: Exchange could not be read, so nothing changes and the next run checks again.
+            $record.lastError = if ($facts.errors.Count) { $facts.errors -join '; ' } else { 'The user was not found in Exchange Online.' }
+            Save-ExLicUserState $record
+            continue
         }
+        $record.lastError = ''
+        $record.lastCheckedUtc = (Get-ExLicNow).ToString('o')
+        $record.recipientType = [string]$facts.mailbox.recipientType
+        $record.exchangeGuid = [string]$facts.mailbox.exchangeGuid
+        if (-not $facts.mailbox.hasMailbox -and $facts.mailbox.recipientType -eq 'MailUser') { Add-ExLicKnownGuid $record $facts.mailbox.exchangeGuid }
         $result = Get-ExLicClassification -Facts $facts -BaselineGuid (Get-ExLicKnownGuids $record) -AddedOutside ($record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
         $before = @{ state = $record.state; classification = $record.classification }
 
@@ -910,6 +925,7 @@ function Invoke-ExLicMonitor {
                     Write-ExLicAudit -Action 'MailboxNoLongerPresent' -Target $record -Before $before -After @{ state = 'Added' }
                 }
                 if ($record.state -eq 'Added' -and $record.addedUtc -and $facts.errors.Count -eq 0 -and
+                    (Test-ExLicExpectedMailUser -Mailbox $facts.mailbox -Record $record) -and
                     ($now - ([datetime]$record.addedUtc).ToUniversalTime()).TotalHours -ge [double]$Settings.observationHours) {
                     $record.state = 'Protected'; $record.protectedUtc = $now.ToString('o'); $record.reasons = @()
                     Write-ExLicAudit -Action 'Protected' -Target $record -Before $before -After @{ state = 'Protected' }
@@ -1017,6 +1033,8 @@ function Test-ExLicWaitingMailbox {
     param($Record, $Settings)
     $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
     if ($facts.errors.Count) { return $false }
+    # A user deleted from Entra continues to the step logic, which sends it to review.
+    if ($facts.user -and -not $facts.mailbox.found) { return $false }
     if (-not $facts.mailbox.hasMailbox) { return $true }
     $problem = Test-ExLicRemediationSafety -Facts $facts -Record $Record -Settings $Settings
     if (-not $problem) { return $true }
@@ -1033,6 +1051,7 @@ function Invoke-ExLicRemediationStep {
     switch ($step) {
         'Evidence' {
             $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
+            if ($facts.user -and -not $facts.mailbox.found) { return $false }
             $problem = Test-ExLicRemediationSafety -Facts $facts -Record $Record -Settings $Settings
             if ($problem) { Set-ExLicNeedsReview $Record $problem; return $false }
             if ($facts.mailbox.hasMailbox) { $Record.evidence = New-ExLicEvidence -Facts $facts -Record $Record }
@@ -1042,6 +1061,7 @@ function Invoke-ExLicRemediationStep {
         }
         'RemoveFromGroup' {
             $facts = Get-ExLicUserFacts -Id $Record.id -IncludeContent
+            if ($facts.user -and -not $facts.mailbox.found) { return $false }
             $problem = Test-ExLicRemediationSafety -Facts $facts -Record $Record -Settings $Settings
             if ($problem) { Set-ExLicNeedsReview $Record $problem; return $false }
             Remove-ExLicGroupMember -GroupId $Settings.groupId -UserId $Record.id
@@ -1080,13 +1100,14 @@ function Invoke-ExLicRemediationStep {
         }
         'WaitForMailUser' {
             $mbx = Get-ExLicMailboxState -ObjectId $Record.id
-            if ($mbx.hasMailbox) { return $false }
+            if (-not $mbx.found -or $mbx.hasMailbox) { return $false }
             if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
             $Record.remediationStep = 'ClearPreviousInfo'
             Save-ExLicUserState $Record
         }
         'ClearPreviousInfo' {
             $mbx = Get-ExLicMailboxState -ObjectId $Record.id
+            if (-not $mbx.found) { return $false }
             if ($mbx.hasMailbox) { $Record.remediationStep = 'WaitForMailUser'; Save-ExLicUserState $Record; return $false }
             if (@($mbx.softDeletedHolds).Count) { Set-ExLicNeedsReview $Record (New-ExLicReason Hold @($mbx.softDeletedHolds -join ', ')); return $false }
             if (-not $Record.evidence.currentGuid) { Set-ExLicNeedsReview $Record (New-ExLicReason CheckFailed @('there is no recorded evidence for this cleanup')); return $false }
@@ -1102,7 +1123,11 @@ function Invoke-ExLicRemediationStep {
         }
         'Verify' {
             $mbx = Get-ExLicMailboxState -ObjectId $Record.id
-            if ($mbx.hasMailbox -or ($mbx.previousType -and $mbx.previousType -ne 'None')) { return $false }
+            if (-not $mbx.found -or $mbx.hasMailbox -or ($mbx.previousType -and $mbx.previousType -ne 'None')) { return $false }
+            # Without a recorded baseline, any MailUser other than the removed mailbox is accepted.
+            $restored = if (Test-ExLicGuid $Record.baselineExchangeGuid) { Test-ExLicExpectedMailUser -Mailbox $mbx -Record $Record }
+            else { $mbx.recipientType -eq 'MailUser' -and [string]$mbx.exchangeGuid -ne [string]$Record.evidence.currentGuid }
+            if (-not $restored) { return $false }
             $Record.remediationStep = ''; $Record.state = 'Remediated'; $Record.blockReadd = $true
             $Record.remediatedUtc = (Get-ExLicNow).ToString('o'); $Record.exchangeGuid = $mbx.exchangeGuid; $Record.recipientType = $mbx.recipientType
             $Record.reasons = @((New-ExLicReason BlockedAfterRemediation))
@@ -1241,6 +1266,7 @@ function Invoke-ExLicRequest {
             if (-not $record -or $record.state -ne 'NeedsReview') { throw 'The user is not waiting for review.' }
             if (-not (Test-ExLicGuid $p.mailboxGuid)) { throw 'The approval does not include the reviewed evidence. Recheck the user, reload the page and approve again.' }
             $facts = Get-ExLicUserFacts -Id $record.id -IncludeContent
+            if ($facts.user -and -not $facts.mailbox.found) { throw 'Exchange Online could not be read for this user. Try again later.' }
             if ($facts.user) { $record.upn = [string]$facts.user.userPrincipalName }
             if ([string]$p.confirmUpn -ne $record.upn) { Save-ExLicUserState $record; throw 'The typed user principal name does not match.' }
             $record.approvedBy = [string]$Request.requestedBy
