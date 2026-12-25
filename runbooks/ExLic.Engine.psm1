@@ -133,6 +133,19 @@ function Test-ExLicGuid {
     [bool]($Value -and ([string]$Value) -ne [guid]::Empty.ToString())
 }
 
+function Add-ExLicKnownGuid {
+    <# Baselines are never discarded: any GUID the on-premises mailbox ever had identifies a migrated mailbox. #>
+    param($Record, [string]$Guid)
+    if ((Test-ExLicGuid $Guid) -and @($Record.baselineHistory) -notcontains $Guid) {
+        $Record.baselineHistory = @(@($Record.baselineHistory | Where-Object { $_ }) + $Guid)
+    }
+}
+
+function Get-ExLicKnownGuids {
+    param($Record)
+    @(@($Record.baselineHistory) + $Record.baselineExchangeGuid | Where-Object { Test-ExLicGuid $_ } | Select-Object -Unique)
+}
+
 function Test-ExLicPreflight {
     <# Pure evaluation of the preflight rules. $Facts comes from Get-ExLicUserFacts. #>
     param($Facts, [string]$ManagedGroupId, [string]$TargetSkuName, [int]$AvailableSeats, $State)
@@ -163,10 +176,11 @@ function Get-ExLicClassification {
       Classifies a group member that has a cloud mailbox. Migration evidence wins over everything else,
       and anything uncertain is never deleted automatically.
     #>
-    param($Facts, [string]$BaselineGuid, [bool]$AddedOutside, [bool]$TreatOrgRetentionAsHold = $true)
+    param($Facts, [string[]]$BaselineGuid, [bool]$AddedOutside, [bool]$TreatOrgRetentionAsHold = $true)
     $mbx = $Facts.mailbox
     if (-not $mbx -or -not $mbx.hasMailbox) { return [pscustomobject]@{ classification = 'NoMailbox'; reasons = @() } }
-    if ((Test-ExLicGuid $BaselineGuid) -and [string]$mbx.exchangeGuid -eq $BaselineGuid) {
+    $known = @($BaselineGuid | Where-Object { Test-ExLicGuid $_ })
+    if ($known -contains [string]$mbx.exchangeGuid) {
         return [pscustomobject]@{ classification = 'Migrated'; reasons = @((New-ExLicReason GuidMatchesBaseline)) }
     }
     if ($Facts.migration) {
@@ -174,7 +188,7 @@ function Get-ExLicClassification {
     }
     $reasons = @()
     if ($Facts.errors.Count) { $reasons += New-ExLicReason CheckFailed @($Facts.errors -join '; ') }
-    if (-not (Test-ExLicGuid $BaselineGuid)) { $reasons += New-ExLicReason NoBaseline }
+    if (-not $known.Count) { $reasons += New-ExLicReason NoBaseline }
     if ($AddedOutside) { $reasons += New-ExLicReason AddedOutside }
     $holds = @(Get-ExLicHolds -Mailbox $mbx -OrgHolds $Facts.orgHolds -TreatOrgRetentionAsHold $TreatOrgRetentionAsHold)
     if ($holds.Count) { $reasons += New-ExLicReason Hold @($holds -join ', ') }
@@ -781,6 +795,8 @@ function Invoke-ExLicAddBatch {
             continue
         }
         # Persist the baseline before the change so an interrupted run never loses it.
+        Add-ExLicKnownGuid $record $record.baselineExchangeGuid
+        Add-ExLicKnownGuid $record $check.exchangeGuid
         $record.baselineExchangeGuid = $check.exchangeGuid
         $record.exchangeGuid = $check.exchangeGuid
         $record.recipientType = $check.recipientType
@@ -818,13 +834,19 @@ function Invoke-ExLicMonitor {
     $records = @{}
     foreach ($r in @(Get-ExLicUserStates)) { $records[$r.id] = $r }
 
-    # Members that left the group outside this application.
+    # Members that left the group outside this application. A single missing read can be a delayed
+    # Graph response, so two consecutive full runs must agree.
     foreach ($r in @($records.Values)) {
-        if ($r.state -in 'Added', 'Protected', 'Migrated', 'Duplicate', 'NeedsReview' -and -not $memberIds[$r.id] -and -not $r.remediationStep -and -not $r.removedByEngine) {
-            $before = $r.state
-            $r.state = 'Removed'; Save-ExLicUserState $r
-            Write-ExLicAudit -Action 'RemovedFromGroupExternally' -Target $r -Before @{ state = $before } -After @{ state = 'Removed' }
+        if ($memberIds[$r.id]) {
+            if ($r.missingReads) { $r.missingReads = 0; Save-ExLicUserState $r }
+            continue
         }
+        if ($OnlyIds -or $r.state -notin 'Added', 'Protected', 'Migrated', 'Duplicate', 'NeedsReview' -or $r.remediationStep -or $r.removedByEngine) { continue }
+        $r.missingReads = [int]$r.missingReads + 1
+        if ($r.missingReads -lt 2) { Save-ExLicUserState $r; continue }
+        $before = $r.state
+        $r.state = 'Removed'; $r.missingReads = 0; Save-ExLicUserState $r
+        Write-ExLicAudit -Action 'RemovedFromGroupExternally' -Target $r -Before @{ state = $before } -After @{ state = 'Removed' }
     }
 
     $detected = [System.Collections.Generic.List[object]]::new()
@@ -840,7 +862,6 @@ function Invoke-ExLicMonitor {
             if (-not $record) { $record = New-ExLicUserRecord -User $m -State 'Added' -Source $source }
             $record.state = 'Added'; $record.source = $source; $record.addedUtc = $now.ToString('o'); $record.removedByEngine = $false
             if ($source -eq 'Outside') {
-                $record.baselineExchangeGuid = ''
                 $record.reasons = @((New-ExLicReason AddedOutside))
                 Write-ExLicAudit -Action 'DetectedOutsideAddition' -Target $record -Before @{ state = $previous } -After @{ state = 'Added'; source = $source }
             } else {
@@ -859,8 +880,9 @@ function Invoke-ExLicMonitor {
         if ($facts.mailbox) {
             $record.recipientType = [string]$facts.mailbox.recipientType
             $record.exchangeGuid = [string]$facts.mailbox.exchangeGuid
+            if (-not $facts.mailbox.hasMailbox -and $facts.mailbox.recipientType -eq 'MailUser') { Add-ExLicKnownGuid $record $facts.mailbox.exchangeGuid }
         }
-        $result = Get-ExLicClassification -Facts $facts -BaselineGuid $record.baselineExchangeGuid -AddedOutside ($record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
+        $result = Get-ExLicClassification -Facts $facts -BaselineGuid (Get-ExLicKnownGuids $record) -AddedOutside ($record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
         $before = @{ state = $record.state; classification = $record.classification }
 
         switch ($result.classification) {
@@ -947,7 +969,7 @@ function Test-ExLicRemediationSafety {
     param($Facts, $Record, $Settings)
     if ($Facts.errors.Count) { return New-ExLicReason CheckFailed @($Facts.errors -join '; ') }
     if (-not $Facts.mailbox.hasMailbox) { return $null }
-    $result = Get-ExLicClassification -Facts $Facts -BaselineGuid $Record.baselineExchangeGuid -AddedOutside ($Record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
+    $result = Get-ExLicClassification -Facts $Facts -BaselineGuid (Get-ExLicKnownGuids $Record) -AddedOutside ($Record.source -eq 'Outside') -TreatOrgRetentionAsHold $Settings.treatOrgRetentionAsHold
     if ($result.classification -eq 'Migrated') { return $result.reasons[0] }
     $hold = @($result.reasons | Where-Object { $_.code -eq 'Hold' })
     if ($hold.Count) { return $hold[0] }
@@ -1122,6 +1144,7 @@ function Invoke-ExLicRequest {
                 }
                 $before = $record.state
                 $record.state = 'Queued'; $record.source = 'App'; $record.queuedUtc = (Get-ExLicNow).ToString('o'); $record.reasons = @()
+                Add-ExLicKnownGuid $record $record.baselineExchangeGuid
                 $record.baselineExchangeGuid = ''; $record.removedByEngine = $false; $record.remediationStartedUtc = ''
                 Save-ExLicUserState $record
                 Write-ExLicAudit -Action 'Queued' -Target $record -Before @{ state = $before } -After @{ state = 'Queued' } @actor

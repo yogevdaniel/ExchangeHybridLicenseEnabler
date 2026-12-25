@@ -64,8 +64,10 @@ Each step is idempotent and saved before the next one. Safety checks (migration,
 
 | Condition | Result |
 |-----------|--------|
-| GUID equals baseline, or a migration user / move request exists | Migrated, never deleted |
+| GUID equals any baseline ever recorded for the user, or a migration user / move request exists | Migrated, never deleted |
 | New GUID, no migration, no hold, no visible items | Duplicate |
 | No baseline, added outside, hold, content, or a check failed | NeedsReview |
+
+Baselines are never discarded, including when a user leaves the group and returns. A member is marked `Removed` only after two consecutive engine runs no longer find it in the group.
 
 "Content" means visible items in any non-system folder, including deleted items. New mailboxes contain hidden system items, which are ignored.

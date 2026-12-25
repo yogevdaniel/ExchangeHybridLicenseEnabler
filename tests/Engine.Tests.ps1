@@ -279,6 +279,46 @@ Describe 'Engine scenarios' {
             (Get-FakeState 'dup').state | Should -Be 'Remediated'
         }
 
+        It 'E2: a migrated mailbox stays protected after it leaves the group and is re-added outside the app' {
+            $baseline = (Get-FakeState 'mig').baselineExchangeGuid
+            Set-FakeDuplicate 'mig'; $global:F.Users.mig.mbx.exchangeGuid = $baseline
+            Invoke-Run
+            $null = $global:F.Members.Remove('mig')
+            Invoke-Run; Invoke-Run
+            (Get-FakeState 'mig').state | Should -Be 'Removed'
+            $null = $global:F.Members.Add('mig')
+            Invoke-Run
+            (Get-FakeState 'mig').state | Should -Be 'Migrated'
+            $req = Add-FakeRequest -Type Approve -Payload @{ id = 'mig'; confirmUpn = 'mig@contoso.test' }
+            Invoke-Run
+            (Get-FakeResult $req).status | Should -Be 'Failed'
+            $global:F.Removed | Should -BeNullOrEmpty
+        }
+
+        It 'E2: an earlier baseline still identifies a migrated mailbox after the user is queued again' {
+            $first = (Get-FakeState 'mig').baselineExchangeGuid
+            $null = $global:F.Members.Remove('mig')
+            Invoke-Run; Invoke-Run
+            $global:F.Users.mig.mbx.exchangeGuid = [guid]::NewGuid().ToString()
+            Add-FakeRequest -Type Queue -Payload @{ ids = @('mig') } | Out-Null
+            Invoke-Run AddBatch
+            Set-FakeDuplicate 'mig'; $global:F.Users.mig.mbx.exchangeGuid = $first
+            Invoke-Run
+            (Get-FakeState 'mig').state | Should -Be 'Migrated'
+        }
+
+        It 'E2: one missing membership read does not remove the user or drop the baseline' {
+            $baseline = (Get-FakeState 'dup').baselineExchangeGuid
+            $null = $global:F.Members.Remove('dup')
+            Invoke-Run
+            $null = $global:F.Members.Add('dup')
+            Invoke-Run
+            $s = Get-FakeState 'dup'
+            $s.state | Should -Be 'Added'
+            $s.source | Should -Be 'App'
+            $s.baselineExchangeGuid | Should -Be $baseline
+        }
+
         It 'takes no action in <mode> mode' -ForEach @(@{ mode = 'ReportOnly'; state = 'Duplicate' }, @{ mode = 'ApprovalRequired'; state = 'NeedsReview' }) {
             Set-FakeSettings @{ mode = $mode }
             Set-FakeDuplicate 'dup'
