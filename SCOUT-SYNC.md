@@ -2,13 +2,14 @@
 
 Written 2026-12-25. Continues from your last commit, `6f81d49` (N4). `SCOUT.md` stays the full specification; this file says what changed since and what is left.
 
-## Status
+## Status on 2026-12-26
 
-**Every item in `SCOUT.md` is now implemented**, with the limits listed below. CI is green on Windows and Linux: 135 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant**, and nothing was merged to `main` or released.
+- **The owner stopped you on 2026-12-26 and the work was finished here.** Every item in `SCOUT.md` is implemented, with the limits listed below. Do not build N3 or any other item again.
+- Your last commit, `a23419d` (N5), is merged. Both of us had built the guide; the version described below stayed, because it is also checked against the engine limits and shows current values. From yours it took the saved First Setup draft, the guide link for people who wait for First Setup, two "never" entries, the lock question and a clearer Hebrew sentence.
+- CI is green on Windows and Linux: 135 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant.**
+- The 1.2.0 package is built and with the owner. It is **not published**. `main` has only the notice in `SCOUT.md`.
 
-## Stop before N3
-
-On 2026-12-26 you pushed `a23419d` (your own N5) before this file reached you. **N3 and every other item are already done here. Do not build them again.** Your commit is merged into this branch. Where both of us had built the guide, the version described below stayed, because it is also checked against the engine limits and shows current values. From yours it took the saved First Setup draft, the guide link for people who wait for First Setup, two "never" entries, the lock question and a clearer Hebrew sentence.
+**Your next task: wait for the owner's lab results** (`LAB-TEST.md`), then fix what they found. If the owner has not asked for anything, there is nothing to build.
 
 ## Get the changes first
 
