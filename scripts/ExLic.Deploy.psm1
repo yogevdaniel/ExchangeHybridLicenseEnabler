@@ -507,7 +507,8 @@ function Edit-ExLicWindowValues {
     param([object[]]$Problems, [System.Collections.IDictionary]$Provided, $Context, [System.Collections.IDictionary]$Answers)
     if (-not $Answers) { $Answers = $Provided }
     $names = @()
-    if ($Context.subscriptions) { $names = @(Get-ExLicSetupSchema | Where-Object level -in 'Basic', 'Advanced' | ForEach-Object name) }
+    # During the installation only the value that failed can still change.
+    if ($Context.subscriptions -and $Problems.code -notcontains 'Capacity') { $names = @(Get-ExLicSetupSchema | Where-Object level -in 'Basic', 'Advanced' | ForEach-Object name) }
     $names += @($Problems | ForEach-Object name | Where-Object { $names -notcontains $_ } | Select-Object -Unique)
     # The regions depend on the subscription, so it is settled first.
     if ($Context.subscriptions -and -not $Context.locations) { $names = @($names | Where-Object { $_ -ne 'location' }) }

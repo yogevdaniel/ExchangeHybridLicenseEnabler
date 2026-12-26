@@ -391,3 +391,135 @@ Describe 'N3: questions answered in the setup window' {
         }
     }
 }
+
+Describe 'N1-N3: a whole installation against a simulated tenant' {
+    BeforeEach {
+        InModuleScope ExLic.Deploy -Parameters @{ drive = "$TestDrive"; root = (Split-Path $PSScriptRoot -Parent) } {
+            param($drive, $root)
+            $script:drive = $drive; $script:root = $root
+            $script:calls = [System.Collections.Generic.List[string]]::new()
+            $script:Run.Connected = $false; $script:Run.Provided = $null; $script:Run.CleaningUp = $false
+            $script:failLicense = $false; $script:badRegions = @()
+            function script:Start-TestRun {
+                param([hashtable]$Options = @{}, [string]$Config = '{}')
+                $file = Join-Path $script:drive "c$([guid]::NewGuid().ToString('N')).json"
+                Set-Content -LiteralPath $file -Value $Config
+                Invoke-ExLicDeployment -Options (@{ Root = $script:root; ConfigFile = $file; LogPath = (Join-Path $script:drive 'run.log') } + $Options)
+            }
+            Mock Write-Host { }
+            Mock Start-Sleep { }
+            Mock Get-Location { $script:drive }
+            Mock Install-ExLicModules { }
+            Mock Connect-ExLicCloud { $script:calls.Add('connect') }
+            Mock Get-AzContext { @{ Tenant = @{ Id = 't' }; Subscription = @{ Id = 's1' } } }
+            Mock Set-AzContext { }
+            Mock Get-ExLicSignedIn { [pscustomobject]@{ name = 'admin@contoso.com'; id = 'admin'; upn = 'admin@contoso.com'; roles = @([pscustomobject]@{ roleTemplateId = '62e90394-69f5-4237-9190-012177145e10' }) } }
+            Mock Get-ExLicRegionProblem { if ($script:badRegions -contains $Answers.location) { 'no quota' } }
+            Mock Publish-ExLicRunbook { $script:calls.Add("publish $Name") }
+            Mock Publish-ExLicWebApp { $script:calls.Add('webapp') }
+            Mock Invoke-ExLicRunbookJob {
+                $script:calls.Add("job $($Parameters.Action)")
+                if ($Parameters.SettingsBase64) { $script:settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Parameters.SettingsBase64)) | ConvertFrom-Json }
+                'HEALTH {"storage":"ok","graph":"ok","exchange":"ok"}'
+            }
+            Mock Invoke-RestMethod { @{ status = 'ok' } }
+            Mock Invoke-ExLicExchangeSetup { @{ roleGroup = 'g' } }
+            Mock Invoke-ExLicTemplate {
+                $script:calls.Add('template')
+                @{ automationAccountName = 'exlic-aa'; automationPrincipalId = 'engine-sp'; webPrincipalId = 'web-sp'; webAppName = 'exlic-web'; webUrl = 'https://exlic.example'; storageAccountName = 'st' }
+            }
+            Mock Invoke-ExLicArm {
+                $verb = if ($Method) { $Method } else { 'GET' }
+                $script:calls.Add("ARM $verb $($Path.Split('?')[0])")
+                switch -Regex ("$verb $Path") {
+                    '^GET /subscriptions\?' { return @{ value = @([pscustomobject]@{ subscriptionId = 's1'; displayName = 'Lab'; tenantId = 't'; state = 'Enabled' }) } }
+                    '^GET .*/locations' { return @{ value = @('westeurope', 'swedencentral' | ForEach-Object { [pscustomobject]@{ name = $_; displayName = $_; metadata = @{ regionType = 'Physical' } } }) } }
+                    '^GET .*/permissions' { return @{ value = @(@{ actions = @('*'); notActions = @() }) } }
+                    '^GET .*/providers/Microsoft\.\w+\?' { return @{ registrationState = 'Registered' } }
+                    '^GET .*/(resources|jobSchedules|schedules)\?' { return @{ value = @() } }
+                }
+            }
+            Mock Invoke-ExLicGraph {
+                $verb = if ($Method) { $Method } else { 'GET' }
+                if ($verb -ne 'GET') { $script:calls.Add("Graph $verb $($Path.Split('?')[0])") }
+                switch -Regex ("$verb $Path") {
+                    '^GET organization' { return @{ value = @(@{ displayName = 'Contoso'; verifiedDomains = @([pscustomobject]@{ name = 'contoso.onmicrosoft.com'; isInitial = $true }) }) } }
+                    '^GET subscribedSkus' { return @{ value = @([pscustomobject]@{ skuId = 'e5'; skuPartNumber = 'SPE_E5'; consumedUnits = 1; prepaidUnits = @{ enabled = 9 }; servicePlans = @([pscustomobject]@{ servicePlanName = 'EXCHANGE_S_ENTERPRISE'; servicePlanId = 'p1'; appliesTo = 'User' }, [pscustomobject]@{ servicePlanName = 'TEAMS1'; servicePlanId = 'p2'; appliesTo = 'User' }) }) } }
+                    '^GET servicePrincipals\(appId' { return [pscustomobject]@{ id = 'resource'; appRoles = @('User.Read.All', 'GroupMember.Read.All', 'Organization.Read.All', 'Application.Read.All', 'Exchange.ManageAsApp', 'GroupMember.ReadWrite.All' | ForEach-Object { [pscustomobject]@{ id = "role-$_"; value = $_; allowedMemberTypes = @('Application') } }) } }
+                    '^GET servicePrincipals/(engine-sp|web-sp)\?' { return [pscustomobject]@{ id = $Matches[1]; appId = "app-$($Matches[1])" } }
+                    '^GET users/' { return [pscustomobject]@{ id = 'admin' } }
+                    '^GET groups/[^/]+\?.*assignedLicenses' { return [pscustomobject]@{ id = 'new-group'; assignedLicenses = @() } }
+                    '^GET ' { return [pscustomobject]@{ value = @() } }
+                    '^POST groups/.*assignLicense' { if ($script:failLicense) { $script:failLicense = $false; throw 'quota: license service is busy' }; return }
+                    '^POST groups$' { return [pscustomobject]@{ id = 'new-group' } }
+                    '^POST ' { return [pscustomobject]@{ id = 'created'; appId = 'web-app' } }
+                }
+            }
+        }
+    }
+    AfterEach { InModuleScope ExLic.Deploy { $script:Run.Options = @{}; $script:Run.Params = @{} } }
+
+    It 'finishes unattended from a complete config file, without a question' {
+        InModuleScope ExLic.Deploy {
+            Mock Read-Host { throw 'No question expected.' }
+            Start-TestRun -Options @{ Force = $true } -Config '{ "location": "westeurope", "acceptPermissions": true, "firstSetup": { "batchSize": 3 } }'
+            (Get-ExLicRunResult).outcome | Should -Be 'done'
+            (Get-ExLicRunResult).webUrl | Should -Be 'https://exlic.example'
+            $script:settings.groupId | Should -Be 'new-group'
+            $script:settings.batchSize | Should -Be 3
+            $script:settings.webServicePrincipalId | Should -Not -BeNullOrEmpty
+            $order = $script:calls -join "`n"
+            $order | Should -Match '(?s)template.*publish Invoke-ExLicEngine.*publish Initialize-ExLicDeployment.*job Initialize.*webapp.*job HealthCheck.*ARM DELETE .*Initialize-ExLicDeployment'
+            Get-Content (Join-Path $script:drive 'exlic-manifest-exlic.json') -Raw | Should -Match '"groupId": "new-group"'
+        }
+    }
+
+    It 'changes nothing unattended when an approval is missing' {
+        InModuleScope ExLic.Deploy {
+            { Start-TestRun -Options @{ Force = $true } -Config '{ "location": "westeurope" }' } | Should -Throw '*1 problem*'
+            @($script:calls | Where-Object { $_ -match '(PUT|POST|PATCH|DELETE) ' -or $_ -eq 'template' }) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'installs through the window, asks again for a region without quota, and continues after a failure' {
+        InModuleScope ExLic.Deploy {
+            Mock Read-Host { throw 'The console must not be used.' }
+            $bridge = New-ExLicBridge
+            $script:badRegions = @('westeurope')
+            $script:failLicense = $true
+            $bridge.Replies.Add(@{ values = @{ location = 'westeurope'; alertEmail = 'ops@contoso.com' } })
+            $bridge.Replies.Add(@{ choice = 'back' })
+            $bridge.Replies.Add(@{ values = @{ location = 'westeurope'; appServiceSku = 'B2' } })
+            $bridge.Replies.Add(@{ choice = 'preview' })
+            $bridge.Replies.Add(@{ choice = 'install' })
+            $bridge.Replies.Add(@{ values = @{ location = 'swedencentral' } })
+            { Start-TestRun -Options @{ Bridge = $bridge } } | Should -Throw '*license service is busy*'
+            $script:Run.Params['alertEmail'] | Should -Be 'ops@contoso.com'
+            $script:Run.Params['appServiceSku'] | Should -Be 'B2'
+            $messages = @($bridge.Messages.ToArray())
+            @($messages | Where-Object type -eq 'values').Count | Should -Be 3
+            @($messages | Where-Object type -eq 'values')[2].names | Should -Be 'location'
+            $bridge.Replies.Count | Should -Be 0
+
+            $again = New-ExLicBridge
+            Start-TestRun -Options @{ Bridge = $again; Retry = $true }
+            (Get-ExLicRunResult).outcome | Should -Be 'done'
+            @($again.Messages.ToArray() | Where-Object type -ne 'log') | Should -BeNullOrEmpty -Because 'everything was answered before'
+            $steps = @($again.Messages.ToArray() | Where-Object level -eq 'Step' | ForEach-Object message)
+            foreach ($step in Get-ExLicDeploymentSteps) { $steps | Should -Contain $step }
+            $saved = (Get-ExLicRunResult).config | ConvertFrom-Json
+            $saved.location | Should -Be 'swedencentral'
+            $saved.acceptPermissions | Should -BeFalse
+        }
+    }
+
+    It 'reports a cancelled review without changing anything' {
+        InModuleScope ExLic.Deploy {
+            $bridge = New-ExLicBridge
+            $bridge.Replies.Add(@{ values = @{ location = 'westeurope' } })
+            $bridge.Replies.Add(@{ stop = $true })
+            { Start-TestRun -Options @{ Bridge = $bridge } } | Should -Throw 'Cancelled.'
+            @($script:calls | Where-Object { $_ -match '(PUT|POST|PATCH|DELETE) ' }) | Should -BeNullOrEmpty
+        }
+    }
+}
