@@ -1,9 +1,15 @@
 # Test results
 
+## Version 1.2.0: automated tests only
+
+Tested on Windows and Linux without a tenant: the engine against a simulated Exchange, Graph and storage, a whole installation (unattended, through the window, with a region without quota, a failure and a retry) against simulated Azure and Graph, the real setup window with a stand-in installation, and the web app with fake data. Exchange, Graph, Azure and all interactive sign-ins still need a live test.
+
+## Version 1.0: lab run
+
 Lab run on 2026-12-24 (tenant without an on-premises Exchange organization or Exchange AD schema, one free E5 seat).
 "Live" means executed against real Entra ID, Exchange Online, Azure Automation and the deployed web app.
 
-## Required scenarios
+### Required scenarios
 
 | # | Scenario | Result | How verified |
 |---|----------|--------|--------------|
