@@ -2,6 +2,16 @@
 
 Updated 2026-12-25 for `main` at `6fb0d5e` (release v1.0.5).
 
+> **Stop: this work is finished on another branch. Do not start N3 or any other item.**
+>
+> Everything in this file is implemented on `claude/zealous-hawking-eb3mq9`, including your `a23419d`. Run the following, then read `SCOUT-SYNC.md`, which says what is left:
+>
+> ```bash
+> git fetch origin
+> git checkout fix/scout-work-order
+> git merge origin/claude/zealous-hawking-eb3mq9
+> ```
+
 - **Part A** - fix the bugs found in the code review.
 - **Part B** - new feature: short setup, config file, setup GUI, First Setup in the web app, and a Guide tab.
 
