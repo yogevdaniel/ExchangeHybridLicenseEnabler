@@ -9,7 +9,7 @@ Written 2026-12-25. Continues from your last commit, `6f81d49` (N4). `SCOUT.md` 
 - CI is green on Windows and Linux: 135 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant.**
 - The 1.2.0 package is built and with the owner. It is **not published**. `main` has only the notice in `SCOUT.md`.
 
-**Your next task: wait for the owner's lab results** (`LAB-TEST.md`), then fix what they found. If the owner has not asked for anything, there is nothing to build.
+**Your next task: publish release 1.2.0**, as described under "Release". The owner approved publishing it before the lab test. After that, build nothing new: wait for the owner's lab results (`LAB-TEST.md`) and fix only what they find.
 
 ## Get the changes first
 
@@ -67,7 +67,7 @@ The "Temporary" commit only printed test pictures; the next commit removed it.
 
 ## Left to do
 
-The owner tests the 1.2.0 package (`LAB-TEST.md`, in Hebrew) and then publishes it. Fix what the test finds, in small commits, and ask the owner before you change anything in a tenant.
+The owner tests the 1.2.0 package (`LAB-TEST.md`, in Hebrew). Fix what the test finds, in small commits, and ask the owner before you change anything in a tenant.
 
 1. **Review the commits above** as you would any other change. The window (`ExLic.Window.psm1`) and `Approve-ExLicDeployment` deserve the most attention.
 2. **Not verified live so far:**
@@ -83,9 +83,10 @@ The owner tests the 1.2.0 package (`LAB-TEST.md`, in Hebrew) and then publishes 
 
 ## Release
 
-**Owner decision, 2026-12-26: skip 1.1.0. The next release is 1.2.0, after the lab test.**
+**Owner decisions:** skip 1.1.0 (2026-12-26), and publish 1.2.0 before the lab test. Do not publish, tag or continue `release/1.1.0`; leave the branch in place.
 
-- Do not publish, tag or continue `release/1.1.0`. It has only the first fixes, and its web app reports version 1.0.0. Leave the branch in place unless the owner asks to delete it.
-- Order: the owner tests the package and publishes the release from this branch; only then is the branch merged to `main`. If a fix is needed first, commit it, let CI pass, and rebuild the package with `scripts/New-ExLicRelease.ps1`.
-- **Merge to `main` and publish the 1.2.0 release together.** The new one-command installer in the README needs `ExchangeHybridLicenseEnabler.zip.sha256`, which release 1.0.5 does not have. If the README reaches `main` first, the command fails.
-- Attach all four files from `release\` to the GitHub release.
+1. Use the four files the owner downloaded. Both ZIP files must have the SHA-256 `ea13ad4dc9f61c329561f0dc2d40c469aab62b5910f2d26a9acbffac6f6db69b`. Older files with the same names exist; do not use them.
+2. If they are missing, build them on this branch with `scripts/New-ExLicRelease.ps1` (needs Node 24 and Pester 5.7.1). Do not use `-SkipChecks`. A rebuilt ZIP has a different hash because it contains file times; that is expected.
+3. Create the release: tag `v1.2.0`, target `claude/zealous-hawking-eb3mq9`, all four files attached, marked as latest. The notes must say that it was tested automatically only.
+4. Download `releases/latest/download/ExchangeHybridLicenseEnabler.zip` and its `.sha256` without signing in, and compare them.
+5. **Do not merge to `main`.** The new installer in the README needs this release, so the merge comes after it, and the owner asks for it separately.
