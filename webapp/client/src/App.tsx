@@ -17,6 +17,7 @@ const Activity = lazy(() => import('./pages/Activity.tsx'));
 const Reports = lazy(() => import('./pages/Reports.tsx'));
 const SettingsPage = lazy(() => import('./pages/Settings.tsx'));
 const Setup = lazy(() => import('./pages/Setup.tsx'));
+const Guide = lazy(() => import('./pages/Guide.tsx'));
 
 function Page() {
   const { path } = useLocation();
@@ -28,8 +29,9 @@ function Page() {
   useEffect(() => {
     if (gated && me.role === 'Admin' && section !== 'setup') navigate('/setup', { replace: true });
   }, [gated, me.role, section]);
-  if (gated) return me.role === 'Admin' ? <Setup /> : <EmptyState title={t('setup.waiting')} />;
+  if (gated) return me.role === 'Admin' ? <Setup /> : <EmptyState title={t('setup.waiting')} action={<RouterLink to="/guide">{t('nav.guide')}</RouterLink>} />;
   switch (section) {
+    case 'guide': return <Guide />;
     case '':
     case 'setup': return <Dashboard />;
     case 'users': return <Users userId={id} />;

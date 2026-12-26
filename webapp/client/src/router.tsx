@@ -13,10 +13,10 @@ export function navigate(to: string, options: { replace?: boolean } = {}) {
 export function useLocation() {
   const href = useSyncExternalStore(
     (l) => { listeners.add(l); return () => listeners.delete(l); },
-    () => window.location.pathname + window.location.search,
+    () => window.location.pathname + window.location.search + window.location.hash,
   );
   const url = new URL(href, window.location.origin);
-  return { path: url.pathname.replace(/\/+$/, '') || '/', params: url.searchParams };
+  return { path: url.pathname.replace(/\/+$/, '') || '/', params: url.searchParams, hash: url.hash };
 }
 
 export function followLink(event: MouseEvent<HTMLElement>, to: string) {
