@@ -722,6 +722,14 @@
         "title": "Guess when a check fails",
         "body": "If Exchange cannot be read, nothing is deleted. The app tries again on the next run."
       },
+      "license": {
+        "title": "Clean up while another license also gives Exchange",
+        "body": "If the person also receives Exchange directly or from another group, the app changes nothing until that license is removed."
+      },
+      "setup": {
+        "title": "Start before you confirm the settings",
+        "body": "Nothing is added or deleted before an Admin completes First Setup. Setup also never licenses the members of an existing group without approval."
+      },
       "mass": {
         "title": "Delete many mailboxes at once",
         "body": "Automatic deletions are limited to {deletionsPerRun} per run and {deletionsPerDay} in 24 hours, and stop completely when the circuit breaker trips."
@@ -890,6 +898,10 @@
       "failedRun": {
         "title": "The last run failed, or some users could not be processed",
         "body": "Often temporary: the next run tries again. If it repeats, open the activity log and read the error."
+      },
+      "lock": {
+        "title": "Why did a run end with \"Another run holds the lock\"?",
+        "body": "Only one engine run works at a time. If a run was stopped in the middle, the next one can start after 15 minutes."
       },
       "noEmail": {
         "title": "Can I get alerts by email?",

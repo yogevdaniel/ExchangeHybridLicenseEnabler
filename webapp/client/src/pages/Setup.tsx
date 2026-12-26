@@ -21,6 +21,8 @@ const STEP_KEYS: Record<(typeof STEPS)[number], string[]> = {
   review: [],
 };
 const PENDING_KEY = 'exlic.setup.request';
+// Kept while the Admin reads the guide.
+const DRAFT_KEY = 'exlic.setup.draft';
 
 export default function SetupPage() {
   const { data, error, reload } = useQuery<Settings>('/settings');
@@ -46,8 +48,10 @@ function Wizard({ current }: { current: Settings }) {
   const { api, reloadMe } = useApp();
   const { submit } = useRequests();
   const { applyDefaults } = usePrefs();
-  const form = useSettingsDraft(current, false, suggest(current));
-  const [step, setStep] = useState(0);
+  const [saved] = useState(() => JSON.parse(sessionStorage.getItem(DRAFT_KEY) ?? 'null') as { step: number; settings: Settings } | null);
+  const form = useSettingsDraft(current, false, saved?.settings ?? suggest(current));
+  const [step, setStep] = useState(saved?.step ?? 0);
+  useEffect(() => sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ step, settings: form.draft })), [step, form.draft]);
   const [details, setDetails] = useState(false);
   const [state, setState] = useState<{ kind: 'idle' | 'saving' | 'pending' } | { kind: 'failed'; message: string }>({ kind: 'idle' });
   const name = STEPS[step];
@@ -68,6 +72,7 @@ function Wizard({ current }: { current: Settings }) {
 
     if (view?.status === 'Done') {
       sessionStorage.removeItem(PENDING_KEY);
+      sessionStorage.removeItem(DRAFT_KEY);
       await reloadMe();
       navigate('/?setup=done', { replace: true });
       return;
@@ -76,6 +81,7 @@ function Wizard({ current }: { current: Settings }) {
     const me = await reloadMe();
     if (me?.setupCompleted) {
       sessionStorage.removeItem(PENDING_KEY);
+      sessionStorage.removeItem(DRAFT_KEY);
       navigate('/', { replace: true });
     } else if (!view) {
       setState({ kind: 'pending' });

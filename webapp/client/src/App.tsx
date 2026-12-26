@@ -29,7 +29,7 @@ function Page() {
   useEffect(() => {
     if (gated && me.role === 'Admin' && section !== 'setup') navigate('/setup', { replace: true });
   }, [gated, me.role, section]);
-  if (gated) return me.role === 'Admin' ? <Setup /> : <EmptyState title={t('setup.waiting')} />;
+  if (gated) return me.role === 'Admin' ? <Setup /> : <EmptyState title={t('setup.waiting')} action={<RouterLink to="/guide">{t('nav.guide')}</RouterLink>} />;
   switch (section) {
     case '':
     case 'setup': return <Dashboard />;

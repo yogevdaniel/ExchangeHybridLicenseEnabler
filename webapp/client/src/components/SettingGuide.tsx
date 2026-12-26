@@ -4,7 +4,6 @@ import { Button, Popover, PopoverSurface, PopoverTrigger } from '@fluentui/react
 import { Info16Regular } from '@fluentui/react-icons';
 import { DEFAULT_SETTINGS, ENGINE_LIMITS, RANGES, type NumericKey } from '../../../shared/settings.ts';
 import type { Settings } from '../../../shared/types.ts';
-import { useApp } from '../api.ts';
 import { useI18n } from '../prefs.tsx';
 import { RouterLink } from '../router.tsx';
 
@@ -70,7 +69,6 @@ export function SettingGuide({ name, current }: { name: GuideSetting; current?: 
 
 export function GuideButton({ name }: { name: GuideSetting }) {
   const { t } = useI18n();
-  const { me } = useApp();
   const label = t(`settings.${name}`);
   return (
     <Popover trapFocus withArrow>
@@ -80,8 +78,7 @@ export function GuideButton({ name }: { name: GuideSetting }) {
       <PopoverSurface className="guide-popover" aria-label={label}>
         <h3>{label}</h3>
         <SettingGuide name={name} />
-        {/* Leaving First Setup would lose the choices made so far. */}
-        {me.setupCompleted && <RouterLink to={`/guide#${name}`}>{t('guide.open')}</RouterLink>}
+        <RouterLink to={`/guide#${name}`}>{t('guide.open')}</RouterLink>
       </PopoverSurface>
     </Popover>
   );

@@ -6,9 +6,13 @@ Written 2026-12-25. Continues from your last commit, `6f81d49` (N4). `SCOUT.md` 
 
 **Every item in `SCOUT.md` is now implemented**, with the limits listed below. CI is green on Windows and Linux: 135 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant**, and nothing was merged to `main` or released.
 
+## Stop before N3
+
+On 2026-12-26 you pushed `a23419d` (your own N5) before this file reached you. **N3 and every other item are already done here. Do not build them again.** Your commit is merged into this branch. Where both of us had built the guide, the version described below stayed, because it is also checked against the engine limits and shows current values. From yours it took the saved First Setup draft, the guide link for people who wait for First Setup, two "never" entries, the lock question and a clearer Hebrew sentence.
+
 ## Get the changes first
 
-The work is on `claude/zealous-hawking-eb3mq9`, which contains all of your commits unchanged.
+The work is on `claude/zealous-hawking-eb3mq9`, which contains all of your commits, including `a23419d`.
 
 ```bash
 git fetch origin
@@ -37,7 +41,7 @@ The "Temporary" commit only printed test pictures; the next commit removed it.
 
 | Item | What it does now | Where |
 |---|---|---|
-| N5 | Guide page for every role in English and Hebrew, with search, anchors (`/guide#batchSize`) and the current value of each setting. An information button next to every field shows the same text. In First Setup it has no link out, so choices are not lost | `client/src/guide.ts`, `pages/Guide.tsx`, `components/SettingGuide.tsx`, `guide` section of `en.json` / `he.json` |
+| N5 | Guide page for every role in English and Hebrew, with search, anchors (`/guide#batchSize`) and the current value of each setting. An information button next to every field shows the same text. First Setup keeps the choices made so far while someone reads the guide | `client/src/guide.ts`, `pages/Guide.tsx`, `components/SettingGuide.tsx`, `guide` section of `en.json` / `he.json` |
 | N3 | WPF setup window by default. Console with `-Console`, `"console": true`, `-Force`, or no desktop | `scripts/ExLic.Window.*`, `Select-ExLicFrontEnd` |
 | E14 | Time budget per phase (60/45/45 minutes); longest-unchecked members first; alert when members were not reached | `Test-ExLicBudgetSpent`, `Invoke-ExLicMonitor` |
 | E15 | A kept mailbox can return to review (Admin, new `Reopen` request) and becomes `Removed` when the user leaves the group | `Invoke-ExLicRequest`, `POST /api/review/:id/reopen` |
