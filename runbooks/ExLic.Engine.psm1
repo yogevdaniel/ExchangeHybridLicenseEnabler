@@ -1357,9 +1357,9 @@ function Invoke-ExLicRemediationStep {
         'Verify' {
             $mbx = Get-ExLicMailboxState -ObjectId $Record.id
             if (-not $mbx.found -or $mbx.hasMailbox -or ($mbx.previousType -and $mbx.previousType -ne 'None')) { return $false }
-            # Without a recorded baseline, any MailUser other than the removed mailbox is accepted.
+            # Without a recorded baseline, the user returns to MailUser, or to User when no Exchange attributes are synced.
             $restored = if (Test-ExLicGuid $Record.baselineExchangeGuid) { Test-ExLicExpectedMailUser -Mailbox $mbx -Record $Record }
-            else { $mbx.recipientType -eq 'MailUser' -and [string]$mbx.exchangeGuid -ne [string]$Record.evidence.currentGuid }
+            else { $mbx.recipientType -in 'MailUser', 'User' -and [string]$mbx.exchangeGuid -ne [string]$Record.evidence.currentGuid }
             if (-not $restored) { return $false }
             $Record.remediationStep = ''; $Record.state = 'Remediated'; $Record.blockReadd = $true; Clear-ExLicApproval $Record
             $Record.remediatedUtc = (Get-ExLicNow).ToString('o'); $Record.exchangeGuid = $mbx.exchangeGuid; $Record.recipientType = $mbx.recipientType

@@ -894,6 +894,22 @@ Describe 'Engine scenarios' {
         }
     }
 
+    It 'finishes the cleanup of a user without on-premises Exchange attributes, who returns to the type User' {
+        $null = New-FakeUser -Id 'plain' -Guid ''
+        $null = $global:F.Members.Add('plain')
+        Set-FakeDuplicate 'plain'
+        Invoke-Run
+        $global:F.SlowDelicense = $true
+        Add-FakeRequest -Type Approve -Payload (New-Approval 'plain') | Out-Null
+        Invoke-Run
+        Disconnect-FakeMailbox 'plain'
+        $global:F.Users.plain.mbx.recipientType = 'User'
+        $global:F.Now = $global:F.Now.AddMinutes(30)
+        Invoke-Run
+        $global:F.Cleared | Should -Be 'plain@contoso.test'
+        (Get-FakeState 'plain').state | Should -Be 'Remediated'
+    }
+
     It 'E13: another license source is found before the user is removed from the group' {
         $null = New-FakeUser -Id 'two'
         Add-FakeRequest -Type Queue -Payload @{ ids = @('two') } | Out-Null

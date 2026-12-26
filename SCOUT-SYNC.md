@@ -4,7 +4,7 @@ Written 2026-12-25. Continues from your last commit, `6f81d49` (N4). `SCOUT.md` 
 
 ## Status
 
-**Every item in `SCOUT.md` is now implemented**, with the limits listed below. CI is green on Windows and Linux: 134 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant**, and nothing was merged to `main` or released.
+**Every item in `SCOUT.md` is now implemented**, with the limits listed below. CI is green on Windows and Linux: 135 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant**, and nothing was merged to `main` or released.
 
 ## Get the changes first
 
@@ -30,6 +30,8 @@ If `--ff-only` is refused, you have local commits that were never pushed: use a 
 | `955491e` | N3: refusing is the default answer when setup asks for broader rights; test the real module behind the window |
 | `91304e4` | N3: report the result of a real deployment to the window |
 | `5f6d19a` | Test a whole installation against a simulated tenant; ask only for the region after a quota problem |
+| `c062c76` | Prepare 1.2.0: lab checklist, current screenshots and honest test status |
+| next | Finish the cleanup of users who return to the type `User` (no on-premises Exchange attributes); they were stuck in `Remediating` until the timeout |
 
 The "Temporary" commit only printed test pictures; the next commit removed it.
 

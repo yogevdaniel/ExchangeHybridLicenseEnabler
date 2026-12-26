@@ -79,7 +79,7 @@ An approval covers only what the Admin reviewed: if the mailbox GUID changed or 
 | No baseline, added outside, hold, content, another previous mailbox, or a check failed | NeedsReview |
 | Exchange cannot be read, or cannot find the user | Unknown: nothing changes, the next run checks again |
 
-A user becomes `Protected`, and a cleanup is reported as done, only when Exchange positively returns a `MailUser` with the baseline GUID.
+A user becomes `Protected`, and a cleanup is reported as done, only when Exchange positively returns a `MailUser` with the baseline GUID. A user who never had a baseline is done once Exchange returns a `MailUser` or `User` without a mailbox.
 
 Baselines are never discarded, including when a user leaves the group and returns. A member is marked `Removed` only after two consecutive engine runs no longer find it in the group.
 
