@@ -7,13 +7,13 @@ Written 2026-12-25. Continues from your last commit, `6f81d49` (N4). `SCOUT.md` 
 - **The owner stopped you on 2026-12-26 and the work was finished here.** Every item in `SCOUT.md` is implemented, with the limits listed below. Do not build N3 or any other item again.
 - Your last commit, `a23419d` (N5), is merged. Both of us had built the guide; the version described below stayed, because it is also checked against the engine limits and shows current values. From yours it took the saved First Setup draft, the guide link for people who wait for First Setup, two "never" entries, the lock question and a clearer Hebrew sentence.
 - CI is green on Windows and Linux: 135 PowerShell tests, 41 web tests, ScriptAnalyzer, `webapp/dist` and Bicep drift. **Nothing has been tested against a live tenant.**
-- The 1.2.0 package is built and with the owner. It is **not published**. `main` has only the notice in `SCOUT.md`.
+- **1.2.0 is published** (2026-12-26, built by you) and this branch is merged to `main`. The published files were downloaded and compared with the tag: same content.
 
-**Your next task: publish release 1.2.0**, as described under "Release". The owner approved publishing it before the lab test. After that, build nothing new: wait for the owner's lab results (`LAB-TEST.md`) and fix only what they find.
+**Your next task: wait for the owner's lab results** (`LAB-TEST.md`) and fix only what they find. Start new work from `main`.
 
 ## Get the changes first
 
-The work is on `claude/zealous-hawking-eb3mq9`, which contains all of your commits, including `a23419d`.
+The work is on `main` and `claude/zealous-hawking-eb3mq9`, which contain all of your commits, including `a23419d`.
 
 ```bash
 git fetch origin
@@ -83,10 +83,4 @@ The owner tests the 1.2.0 package (`LAB-TEST.md`, in Hebrew). Fix what the test 
 
 ## Release
 
-**Owner decisions:** skip 1.1.0 (2026-12-26), and publish 1.2.0 before the lab test. Do not publish, tag or continue `release/1.1.0`; leave the branch in place.
-
-1. Use the four files the owner downloaded. Both ZIP files must have the SHA-256 `ea13ad4dc9f61c329561f0dc2d40c469aab62b5910f2d26a9acbffac6f6db69b`. Older files with the same names exist; do not use them.
-2. If they are missing, build them on this branch with `scripts/New-ExLicRelease.ps1` (needs Node 24 and Pester 5.7.1). Do not use `-SkipChecks`. A rebuilt ZIP has a different hash because it contains file times; that is expected.
-3. Create the release: tag `v1.2.0`, target `claude/zealous-hawking-eb3mq9`, all four files attached, marked as latest. The notes must say that it was tested automatically only.
-4. Download `releases/latest/download/ExchangeHybridLicenseEnabler.zip` and its `.sha256` without signing in, and compare them.
-5. **Do not merge to `main`.** The new installer in the README needs this release, so the merge comes after it, and the owner asks for it separately.
+1.2.0 is published from tag `v1.2.0`; 1.1.0 was skipped, so leave `release/1.1.0` alone. For the next release, raise the version in `webapp/package.json`, build, let CI pass, run `scripts/New-ExLicRelease.ps1` without `-SkipChecks`, and attach all four files. The README installer needs the `.sha256` file in every release. Publish only when the owner asks.
