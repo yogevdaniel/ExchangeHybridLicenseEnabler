@@ -74,6 +74,9 @@ The "Temporary" commit only printed test pictures; the next commit removed it.
 
 ## Release
 
-- **`release/1.1.0` does not contain any of this**, and its web app reports version 1.0.0. The simplest path is to skip 1.1.0 and release 1.2.0. **Owner decision.**
+**Owner decision, 2026-12-26: skip 1.1.0. The next release is 1.2.0, after the lab test.**
+
+- Do not publish, tag or continue `release/1.1.0`. It has only the first fixes, and its web app reports version 1.0.0. Leave the branch in place unless the owner asks to delete it.
+- Order: review the commits, lab test with the owner's approval, fix what it finds, then ask the owner to approve the merge and the release.
 - **Merge to `main` and publish the 1.2.0 release together.** The new one-command installer in the README needs `ExchangeHybridLicenseEnabler.zip.sha256`, which release 1.0.5 does not have. If the README reaches `main` first, the command fails.
 - Attach all four files from `release\` to the GitHub release. The owner publishes it.

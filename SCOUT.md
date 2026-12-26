@@ -54,8 +54,8 @@ However, several paths break the README guarantees "a migrated mailbox is never 
 2. **Safety:** E1, E2, E5, E6, E7, E12. They share the identity, evidence and classification code.
 3. **Breaker:** E3, E4.
 4. **Flow:** E8, E9, E10, E11, E13.
-5. **Permissions and deployment:** D1, D2, D3, S1, S2, S3, O1. Suggested release: **1.1.0**.
-6. **Part B:** N1 and N2, then N4, N5, and N3 last. Suggested release: **1.2.0**.
+5. **Permissions and deployment:** D1, D2, D3, S1, S2, S3, O1.
+6. **Part B:** N1 and N2, then N4, N5, and N3 last. Everything is released together as **1.2.0**; 1.1.0 is skipped (owner decision, 2026-12-26).
 7. E14 and the remaining P2 items.
 
 Part B rewrites the same setup code as D1 and D3. Fix those first and keep their protections in the new flow. Prepare releases, but let the owner publish them.
